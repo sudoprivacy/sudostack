@@ -7,7 +7,7 @@
     "origin": "https://agent.sudoprivacy.com"
   },
   "router": {
-    "baseUrl": "https://hk.sudorouter.ai/v1"
+    "baseUrl": "https://api.sudorouter.ai/v1"
   },
   "scode": {
     "version": "v0.2.44",

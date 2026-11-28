@@ -73,6 +73,14 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(stopped["Docker 服务"], "fail")
 
 
+class RouterBaseTest(StateTestCase):
+    def test_inspect_checks_the_verified_router(self):
+        lock = hc.load_lock(HERE)
+        self.assertEqual(ops.router_base(self.p, lock), lock["router"]["baseUrl"].rstrip("/"))
+        hc.write_private_json(self.p["secrets"] / "router.json", {"base_url": "https://router.example/v1/"})
+        self.assertEqual(ops.router_base(self.p, lock), "https://router.example/v1")
+
+
 class ConfigTest(StateTestCase):
     def test_sync_and_scode_config(self):
         bootstrap.sync_runtime(self.p, None)

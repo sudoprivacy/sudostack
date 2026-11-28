@@ -490,6 +490,8 @@ def main(argv: list[str] | None = None) -> int:
         scode = ensure_scode(p, lock, args.scode)
         saved = hc.read_json(p["secrets"] / "router.json")
         router = None
+        if saved and args.router_url and saved.get("base_url", "").rstrip("/") != args.router_url.rstrip("/"):
+            saved = None  # a different router was requested; verify the key against it again
         if saved and not args.relogin:
             try:
                 models = hc.chat_models(list_models(saved["base_url"], saved["api_key"]))

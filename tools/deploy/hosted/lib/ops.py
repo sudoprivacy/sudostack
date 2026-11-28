@@ -172,7 +172,14 @@ kv time_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 """
 
 
-def evaluate(facts: dict[str, str], lock: dict[str, Any], port: int) -> list[dict[str, str]]:
+def router_base(p, lock: dict[str, Any]) -> str:
+    """The router the wizard verified (it may be a --router-url override), else the pinned default."""
+    saved = hc.read_json(p["secrets"] / "router.json") or {}
+    return str(saved.get("base_url") or lock["router"]["baseUrl"]).rstrip("/")
+
+
+def evaluate(facts: dict[str, str], lock: dict[str, Any], port: int,
+             router_url: str | None = None) -> list[dict[str, str]]:
     checks: list[dict[str, str]] = []
 
     def add(name: str, status: str, detail: str) -> None:
@@ -204,7 +211,7 @@ def evaluate(facts: dict[str, str], lock: dict[str, Any], port: int) -> list[dic
         add("端口", "warn", f"{port} 已被占用，需要换一个端口")
     router = facts.get("router_http", "000")
     add("SudoRouter 连通", "ok" if router in ("200", "401") else "fail",
-        f"{lock['router']['baseUrl']} → HTTP {router}")
+        f"{router_url or lock['router']['baseUrl']} → HTTP {router}")
     gh = facts.get("github_http", "000")
     add("下载源连通", "ok" if gh.startswith(("2", "3")) else "fail", f"github.com → HTTP {gh}")
     if facts.get("existing_install") == "yes":
@@ -216,11 +223,12 @@ def act_inspect(p, a) -> dict[str, Any]:
     target = require_target(p)
     lock = hc.load_lock(RUNTIME)
     port = int(a.port or lock["mosswork"]["defaultPort"])
-    env = (f"PORT={port}\nROUTER={shlex.quote(lock['router']['baseUrl'])}\n"
+    router_url = router_base(p, lock)
+    env = (f"PORT={port}\nROUTER={shlex.quote(router_url)}\n"
            f"INSTALL_DIR={shlex.quote(lock['mosswork']['installDir'])}\n")
     proc = remote(p, target, env + PROBE, timeout=90)
     facts = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
-    checks = evaluate(facts, lock, port)
+    checks = evaluate(facts, lock, port, router_url)
     out(f"目标 {target_label(target)} 检查结果：")
     icon = {"ok": "✓", "warn": "!", "fail": "✗"}
     for c in checks:
