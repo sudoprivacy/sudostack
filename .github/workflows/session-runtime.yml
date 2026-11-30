@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# Superseded PR runs cancel; tag/main runs queue.
+concurrency:
+  group: session-runtime-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   package-checks:
     strategy:
@@ -36,3 +41,4 @@ jobs:
         with:
           name: session-runtime-${{ matrix.os }}
           path: packages/session-runtime/sudo-session-runtime-*.tgz
+          retention-days: 5
