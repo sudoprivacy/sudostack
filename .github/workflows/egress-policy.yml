@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# Tag pushes publish releases and must never cancel; PR runs cancel when
+# superseded by a newer sync.
+concurrency:
+  group: egress-policy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   package-checks:
     runs-on: ubuntu-latest
@@ -31,6 +37,7 @@ jobs:
           path: |
             packages/egress-policy/sudo-egress-policy-*.tgz
             packages/egress-policy/SHA256SUMS.txt
+          retention-days: 5
   publish:
     if: startsWith(github.ref, 'refs/tags/egress-policy-v')
     needs: package-checks
