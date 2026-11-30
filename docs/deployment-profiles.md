@@ -75,6 +75,14 @@ target identity, execution ledger and gateway reads stay at the installation.
 On the ARM64 Spark the released AMD64 enterprise web image requires a separate
 web host. Browser users need access to the dashboard only.
 
+`tools/deploy/MossWork.Caddyfile` serves the dashboard and its WebSocket on
+one HTTPS origin. Supply the site's DNS name (`MOSSWORK_WEB_HOST`), trusted
+certificate and key files (`MOSSWORK_TLS_CERT`, `MOSSWORK_TLS_KEY`), and
+the office-facing address (`MOSSWORK_HTTPS_BIND`). Set `MOSSWORK_WEB_UPSTREAM`
+to the loopback dashboard socket. This is a standalone configuration for a
+new proxy. A deployment with an existing ingress can use the same single-origin
+reverse proxy there. Keep the model and site bridge off the public listener.
+
 The [personal macOS bootstrap](deployment/personal-macos.md) starts a Sudo Private
 deployment on a customer-operated Mac. Additional Macs and GPU nodes remain in
 that same private deployment. Edge means the whole environment is delivered as
