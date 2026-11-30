@@ -56,6 +56,25 @@ process activation alone does not establish those properties.
 
 ## Profiles
 
+### MossWork browser deployment
+
+Cloud and Edge use the same product release and the same operator entry point.
+Run `python3 tools/deploy/mosswork_web.py inspect https://<product-host>` to
+check the server's database readiness and discover its actual desktop-client
+catalog. For a new Linux AMD64 web host, stage the official v0.0.11 installer,
+deployment archive, image archive and checksum manifest. Run
+`python3 tools/deploy/mosswork_web.py install --assets <release-dir> --install-dir <install-dir>`.
+The default web listener is loopback. Put the authenticated dashboard behind
+the site's HTTPS reverse proxy. Existing service upgrades follow the product
+release procedure for the deployment's data directory.
+
+The browser server and inference host may be separate computers. For the
+residential profile the web host authenticates to a private, single-model
+Chat Completions ingress backed by the GPU host's SudoRouter. Device policy,
+target identity, execution ledger and gateway reads stay at the installation.
+On the ARM64 Spark the released AMD64 enterprise web image requires a separate
+web host. Browser users need access to the dashboard only.
+
 The [personal macOS bootstrap](deployment/personal-macos.md) starts a Sudo Private
 deployment on a customer-operated Mac. Additional Macs and GPU nodes remain in
 that same private deployment. Edge means the whole environment is delivered as
