@@ -16,7 +16,11 @@ macOS 上可以直接双击 `Start.command`。控制端需要 macOS 或 Linux，
 向导依次执行：
 
 1. 下载 scode，并按 `bootstrap.lock.json` 中锁定的版本和 SHA256 校验（先试国内镜像，再试 GitHub）
-2. 登录 SudoCloud（`agent.sudoprivacy.com`）：用手机号和验证码登录，或者用邀请码注册，然后从登录响应和 `local-runtime` 取得 SudoRouter Key；也可以手动粘贴 Key
+2. 登录 SudoCloud（`agent.sudoprivacy.com`）：
+   - 默认用浏览器登录（设备码授权，RFC 8628）。向导显示网址和授权码，用户在浏览器里登录（新用户用邀请码注册）并确认本机，终端从不输入验证码。
+   - 备选：在终端输入手机号和短信验证码，或手动粘贴 Key。
+   - 登录后用 `local-runtime` 取得 SudoRouter Key，并显示账户余额。
+   - SudoCloud 的 `system-config` 公布了 `device_authorization` 时才提供浏览器登录；旧的 moss 服务端仍可用终端验证码登录。
 3. 用 `GET /models` 和一次真实的 `chat/completions` 调用验证 Key，选择模型
 4. 写入隔离的 scode 配置（`SCODE_GLOBAL_CONFIG_DIR`），不影响用户已有的 scode 配置
 5. 以固定参数启动部署助手：
@@ -101,4 +105,5 @@ e2e/e2e.sh reset; e2e/e2e.sh down  # 清理
 - Mosswork 使用 Bootstrap 用户本人的 SudoRouter Key，所有员工的用量都计入这一个账户。
 - 凭证以 0600 文件保存，后续改为 Keychain。
 - 制品只校验 SHA256，没有签名。
-- SudoCloud 手机号登录和注册需要真实的手机号和短信，尚未实际跑过；接口形状来自 moss `server.ts`。
+- 浏览器登录、终端验证码登录和注册都已在本地 SudoCloud（moss `sudocloud` 分支）上端到端验证过；生产环境的真实短信下发尚未验证。
+- 部署助手的 scode 配置关闭了命名空间隔离（`sandbox.namespaceRestrictions: false`），否则本机模式下的后台安装任务会被回收；命令范围仍由 Guard Hook 限定为 `actions/ops`。端到端验证覆盖的是 SSH 远程模式。

@@ -128,11 +128,13 @@ class HttpError(Exception):
 
 
 def http_json(method: str, url: str, body: Any = None, token: str | None = None,
-              timeout: float = 30.0) -> Any:
+              timeout: float = 30.0, headers: dict[str, str] | None = None) -> Any:
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Accept", "application/json")
     req.add_header("User-Agent", "sudoprivate-hosted-bootstrap/1")
+    for name, value in (headers or {}).items():
+        req.add_header(name, value)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     if token:
