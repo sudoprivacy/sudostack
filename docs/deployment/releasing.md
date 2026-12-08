@@ -196,3 +196,13 @@ python3 tools/deploy/release_notes.py \
 ```
 
 构建流程会将此文件加入 GitHub 交付目录的 `SHA256SUMS`，并用 `gh release create --notes-file README.md` 发布。完整包、分项来源及 SHA256 均取自本次构建记录，避免手写版本表与实际交付不一致。
+
+### macOS 网关的实机发布回读
+
+在每台目标 Mac 上用服务账号执行下列命令。摘要取自已批准的 Darwin 可执行文件发布记录。工具检查监听进程映射的文件和本机健康接口，全程只读取状态。
+
+```sh
+python3 tools/deploy/verify_macos_gateway.py --port 8088 --expected-sha256 "$gateway_sha256"
+```
+
+退出码 0 表示版本匹配且健康，2 表示网关健康但版本不同，1 表示无法取得有效回执。JSON 中的主机名、可执行文件名和实测 SHA-256 可写入本次发布记录。
