@@ -203,6 +203,7 @@ jobs:
         with:
           name: sudostack-installation-evidence
           path: evidence/*
+          retention-days: 5
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sudostack-v')
     needs: [assemble, qualify]
