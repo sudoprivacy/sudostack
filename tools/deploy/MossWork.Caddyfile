@@ -1,0 +1,10 @@
+{
+	admin off
+	auto_https disable_redirects
+}
+
+https://{$MOSSWORK_WEB_HOST}:{$MOSSWORK_HTTPS_PORT:443} {
+	bind {$MOSSWORK_HTTPS_BIND:127.0.0.1}
+	tls {$MOSSWORK_TLS_CERT} {$MOSSWORK_TLS_KEY}
+	reverse_proxy {$MOSSWORK_WEB_UPSTREAM:127.0.0.1:8088}
+}
