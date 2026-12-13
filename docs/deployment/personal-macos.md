@@ -573,3 +573,39 @@ The 2026-11-16 ARM64 run passed both task/transport checks. The model run's ACP
 close timed out after one second before child cleanup; independent inspection
 found no remaining owned process or temporary key. The artifact and session
 were retained. This is not reboot, roaming, uptime or signed-installer acceptance.
+
+## Always-on device operations session
+
+The device can host one SudoCode operations session from its own account.
+Stage a pinned SudoCode binary under the device runtime's `bin/scode` and use
+the existing Nexus client enrollment with a dedicated Agent identity.
+Provision the model account in the runtime's private `config/sudocode.json`
+and set `agentName`, `model`, `auth_profile`, and `permissions.defaultMode`
+in that runtime's `config/settings.json`. Keep that configuration and the
+Nexus credential owned by the device account.
+
+Copy `tools/deploy/macos_ops_agent.py` to the runtime's
+`bin/launch-device-agent.py` and render its system service as the device account.
+
+```sh
+python3 -B "$runtime/bin/launch-device-agent.py" --prepare "$runtime" --label "$label" > "$plist"
+sudo /usr/bin/install -o root -g wheel -m 0644 "$plist" "/Library/LaunchDaemons/$label.plist"
+sudo /bin/launchctl bootstrap system "/Library/LaunchDaemons/$label.plist"
+/bin/launchctl print "system/$label"
+```
+
+The system job runs as the designated device user. macOS independently controls
+OS-level elevation for commands from that account. The launcher gives the native
+SudoCode REPL a private terminal and lets it receive Nexus messages directly.
+It uses an exclusive runtime lock and resumes the one saved SudoCode session
+after a restart. The launcher log records process starts without recording
+terminal contents. Native SudoCode session storage retains task results.
+The launcher sets the native per-Agent manifest store under
+`~/.local/share/sudocode/ops-agents/`. This keeps manifest paths valid when the
+runtime lives under macOS Application Support.
+
+During rollout, verify the account's exact model and API route, then dispatch a
+real scoped device task. Check its authenticated result and device evidence.
+Restart the service when it is idle and confirm that it resumes the same
+session. A device boot without a login also requires the private network
+connection to start and become reachable independently of the desktop.
