@@ -144,15 +144,19 @@ class CloudCredentialTest(StateTestCase):
         self.assertFalse(bootstrap.insufficient_quota(hc.HttpError(403, {"error": {"code": "model_not_allowed"}}, "u")))
         self.assertFalse(bootstrap.insufficient_quota(OSError("x")))
 
-    def test_saved_session_is_reused_and_refreshed(self):
+    def _saved_session(self, refresh_path):
         hc.write_private_json(self.p["secrets"] / "sudocloud.json", {
             "origin": "https://cloud.example", "access_token": "old", "refresh_token": "r1"})
         calls = []
 
-        def fake(method, url, body=None, token=None, timeout=30.0):
-            calls.append((method, url.rsplit("/", 2)[-1], token, (body or {}).get("grant_type")))
+        def fake(method, url, body=None, token=None, timeout=30.0, headers=None):
+            calls.append((url.rsplit("/", 2)[-1], token, (body or {}).get("grant_type"), (headers or {}).get("X-Device-Id")))
             if url.endswith("/local-runtime") and token == "old":
                 raise hc.HttpError(401, {"error": "Unauthorized"}, url)
+            if url.endswith("/auth/refresh"):
+                if refresh_path != "refresh":
+                    raise hc.HttpError(404, {"msg": "Not Found"}, url)
+                return {"success": True, "access_token": "new", "refresh_token": "r2", "expires_in": 7200}
             if url.endswith("/auth/login"):
                 return {"access_token": "new", "refresh_token": "r2"}
             return {"localRuntime": {"status": "ready"}, "sudorouter_key": "sk-x",
@@ -165,7 +169,72 @@ class CloudCredentialTest(StateTestCase):
         finally:
             hc.http_json = original
         self.assertEqual(data["sudorouter_key"], "sk-x")
-        self.assertEqual([c[3] for c in calls], [None, "refresh_token", None])
         saved = json.loads((self.p["secrets"] / "sudocloud.json").read_text())
         self.assertEqual((saved["access_token"], saved["refresh_token"]), ("new", "r2"))
         self.assertIsNone(bootstrap.saved_cloud_runtime(self.p, "https://other.example"))
+        self.assertTrue(all(call[3] == "sudocode-bootstrap" for call in calls))
+        return [call[0] for call in calls]
+
+    def test_saved_session_refreshes_on_sudocloud(self):
+        self.assertEqual(self._saved_session("refresh"), ["local-runtime", "refresh", "local-runtime"])
+
+    def test_saved_session_refreshes_on_earlier_moss(self):
+        self.assertEqual(self._saved_session("login"), ["local-runtime", "refresh", "login", "local-runtime"])
+
+    def test_device_login_polls_until_approved(self):
+        replies = [
+            hc.HttpError(400, {"error": "authorization_pending"}, "u"),
+            hc.HttpError(400, {"error": "slow_down"}, "u"),
+            {"access_token": "a1", "refresh_token": "r1", "token_type": "Bearer"},
+        ]
+        sleeps = []
+
+        def fake(method, url, body=None, token=None, timeout=30.0, headers=None):
+            if url.endswith("/device/code"):
+                self.assertEqual(body["client_id"], "sudocode-bootstrap")
+                return {"device_code": "dc", "user_code": "BCDF-GHJK", "verification_uri": "https://cloud.example/device",
+                        "verification_uri_complete": "https://cloud.example/device?code=BCDF-GHJK", "expires_in": 600, "interval": 5}
+            self.assertEqual(body["grant_type"], bootstrap.DEVICE_GRANT)
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        original, opener = hc.http_json, bootstrap.open_browser
+        hc.http_json, bootstrap.open_browser = fake, (lambda url: False)
+        try:
+            tokens = bootstrap.device_login("https://cloud.example", sleep=sleeps.append, clock=lambda: 0)
+        finally:
+            hc.http_json, bootstrap.open_browser = original, opener
+        self.assertEqual(tokens["access_token"], "a1")
+        self.assertEqual(sleeps, [5, 5, 10])
+
+    def test_device_login_stops_on_denial(self):
+        def fake(method, url, body=None, token=None, timeout=30.0, headers=None):
+            if url.endswith("/device/code"):
+                return {"device_code": "dc", "user_code": "BCDF-GHJK", "verification_uri": "https://cloud.example/device",
+                        "expires_in": 600, "interval": 1}
+            raise hc.HttpError(400, {"error": "access_denied"}, url)
+
+        original, opener = hc.http_json, bootstrap.open_browser
+        hc.http_json, bootstrap.open_browser = fake, (lambda url: False)
+        try:
+            with self.assertRaises(bootstrap.Abort):
+                bootstrap.device_login("https://cloud.example", sleep=lambda s: None, clock=lambda: 0)
+        finally:
+            hc.http_json, bootstrap.open_browser = original, opener
+
+    def test_runtime_is_fetched_after_a_session_only_login(self):
+        def fake(method, url, body=None, token=None, timeout=30.0, headers=None):
+            self.assertEqual(token, "a1")
+            return {"localRuntime": {"status": "ready"}, "sudorouter_key": "sk-y", "balance_usd": 4.5,
+                    "model_service_url": "https://router.example/v1", "models": ["gpt-5.4"], "scode_auto_model": "gpt-5.4"}
+
+        original = hc.http_json
+        hc.http_json = fake
+        try:
+            data = bootstrap.resolve_runtime("https://cloud.example", {"access_token": "a1", "refresh_token": "r1"})
+        finally:
+            hc.http_json = original
+        self.assertEqual((data["sudorouter_key"], data["refresh_token"]), ("sk-y", "r1"))
+        self.assertEqual(bootstrap.runtime_credentials("https://cloud.example", data)["suggested_model"], "gpt-5.4")

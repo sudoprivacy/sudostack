@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import shlex
+import socket
 import shutil
 import sys
 import tarfile
@@ -159,9 +160,31 @@ def ensure_scode(p: dict[str, Path], lock: dict[str, Any], override: str | None)
 
 
 # ── 3. SudoCloud sign-in ────────────────────────────────────────────────────
+#
+# Preferred: device authorization (RFC 8628). The user signs in (or registers
+# with an invitation) in a browser and confirms this host; the terminal never
+# handles an SMS code. Fallbacks: SMS code in the terminal, or a pasted key.
+# Both SudoCloud and the earlier moss server are supported: they differ in how
+# an unregistered phone and token refresh are answered.
+
+DEVICE_CLIENT_ID = "sudocode-bootstrap"
+DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+
+
+def cloud(method: str, origin: str, path: str, body: Any = None, token: str | None = None) -> Any:
+    return hc.http_json(method, f"{origin}{path}", body, token=token, headers={"X-Device-Id": DEVICE_CLIENT_ID})
+
 
 def cloud_post(origin: str, path: str, body: dict) -> dict:
-    return hc.http_json("POST", f"{origin}{path}", body)
+    return cloud("POST", origin, path, body)
+
+
+def cloud_public_config(origin: str) -> dict:
+    try:
+        resp = cloud("GET", origin, "/api/v1/system-config")
+    except (hc.HttpError, OSError):
+        return {}
+    return (resp or {}).get("data") or {}
 
 
 def send_code(origin: str, phone: str) -> None:
@@ -172,6 +195,13 @@ def send_code(origin: str, phone: str) -> None:
     if not resp.get("success"):
         raise Abort(f"发送验证码失败：{hc.error_message(resp)}")
     say("验证码已发送。")
+
+
+def session_of(resp: dict) -> dict:
+    data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+    if not data.get("access_token"):
+        raise Abort(f"登录失败：{hc.error_message(resp)}")
+    return data
 
 
 def phone_login(origin: str) -> dict:
@@ -187,13 +217,26 @@ def phone_login(origin: str) -> dict:
                 return phone_register(origin, phone)
             raise Abort("未登录") from None
         raise Abort(f"登录失败：{hc.error_message(err.body)}") from None
-    return resp.get("data") or resp
+    if resp.get("need_register") and resp.get("register_token"):
+        say("该手机号尚未注册 SudoCloud，填写邀请码即可完成注册。")
+        invitation = ask("邀请码")
+        nickname = ask("名称（公司或个人）")
+        try:
+            resp = cloud_post(origin, "/api/v1/auth/register", {
+                "register_token": resp["register_token"], "nickname": nickname, "invitation_code": invitation})
+        except hc.HttpError as err:
+            raise Abort(f"注册失败：{hc.error_message(err.body)}") from None
+        say("注册成功，已开通 SudoRouter 账户。")
+    if resp.get("success") is False:
+        raise Abort(f"登录失败：{hc.error_message(resp)}")
+    return session_of(resp)
 
 
 def phone_register(origin: str, phone: str | None = None) -> dict:
+    """Registration on servers that take the SMS code in the register call."""
     phone = phone or ask("手机号")
     invitation = ask("邀请码")
-    nickname = ask("昵称（显示名）")
+    nickname = ask("名称（公司或个人）")
     send_code(origin, phone)
     code = ask_secret("短信验证码")
     try:
@@ -202,7 +245,58 @@ def phone_register(origin: str, phone: str | None = None) -> dict:
     except hc.HttpError as err:
         raise Abort(f"注册失败：{hc.error_message(err.body)}") from None
     say("注册成功，已开通 SudoRouter 账户。")
-    return resp.get("data") or resp
+    return session_of(resp)
+
+
+def open_browser(url: str) -> bool:
+    if os.environ.get("SSH_CONNECTION") or (sys.platform.startswith("linux") and not os.environ.get("DISPLAY")):
+        return False
+    try:
+        import webbrowser
+        return webbrowser.open(url, new=2)
+    except Exception:  # noqa: BLE001 - a browser that cannot open is not an error
+        return False
+
+
+def device_login(origin: str, sleep=time.sleep, clock=time.monotonic) -> dict:
+    try:
+        start = cloud_post(origin, "/api/v1/oauth/device/code", {
+            "client_id": DEVICE_CLIENT_ID, "scope": "runtime", "device_name": socket.gethostname()[:100]})
+    except hc.HttpError as err:
+        raise Abort(f"无法发起浏览器登录：{hc.error_message(err.body)}") from None
+    url = start.get("verification_uri_complete") or start["verification_uri"]
+    say("")
+    say("请在浏览器中登录 SudoCloud 并授权本机（手机浏览器也可以）：")
+    say(f"  网址：{start['verification_uri']}")
+    say(f"  授权码：{start['user_code']}")
+    if open_browser(url):
+        say("已尝试自动打开浏览器。")
+    say("新用户可在登录页用邀请码注册。等待授权中…（Ctrl-C 取消）")
+    interval = int(start.get("interval") or 5)
+    deadline = clock() + int(start.get("expires_in") or 600)
+    while clock() < deadline:
+        sleep(interval)
+        try:
+            tokens = cloud_post(origin, "/api/v1/oauth/device/token", {
+                "grant_type": DEVICE_GRANT, "device_code": start["device_code"], "client_id": DEVICE_CLIENT_ID})
+        except hc.HttpError as err:
+            error = err.body.get("error") if isinstance(err.body, dict) else None
+            if error == "authorization_pending":
+                continue
+            if error == "slow_down":
+                interval += 5
+                continue
+            if error == "access_denied":
+                raise Abort("已在浏览器中拒绝授权。") from None
+            if error == "expired_token":
+                break
+            raise Abort(f"浏览器登录失败：{hc.error_message(err.body)}") from None
+        except OSError:
+            continue
+        if tokens.get("access_token"):
+            say("已授权。")
+            return tokens
+    raise Abort("授权码已过期，请重新运行。")
 
 
 RUNTIME_HINT = {
@@ -215,6 +309,9 @@ RUNTIME_HINT = {
 
 def resolve_runtime(origin: str, data: dict) -> dict:
     token = data.get("access_token")
+    if token and not data.get("localRuntime"):
+        data = {**cloud("GET", origin, "/api/v1/client/local-runtime", token=token), "access_token": token,
+                "refresh_token": data.get("refresh_token")}
     for attempt in range(4):
         status = (data.get("localRuntime") or {}).get("status")
         if status == "ready" and data.get("sudorouter_key"):
@@ -223,8 +320,34 @@ def resolve_runtime(origin: str, data: dict) -> dict:
         if status != "credential_pending" or not token or attempt == 3:
             break
         time.sleep(3)
-        data = {**hc.http_json("GET", f"{origin}/api/v1/client/local-runtime", token=token), "access_token": token}
+        data = {**cloud("GET", origin, "/api/v1/client/local-runtime", token=token), "access_token": token,
+                "refresh_token": data.get("refresh_token")}
     raise Abort("未能从 SudoCloud 获取可用的 SudoRouter Key。")
+
+
+def refresh_session(origin: str, refresh_token: str) -> dict | None:
+    """SudoCloud refresh endpoint first, then the earlier moss grant form."""
+    for path, body in (("/api/v1/auth/refresh", {"refresh_token": refresh_token}),
+                       ("/api/v1/auth/login", {"grant_type": "refresh_token", "refresh_token": refresh_token})):
+        try:
+            resp = cloud_post(origin, path, body)
+        except (hc.HttpError, OSError):
+            continue
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+        if data.get("access_token"):
+            return data
+    return None
+
+
+def save_cloud_session(p: dict[str, Path], origin: str, data: dict) -> None:
+    hc.write_private_json(p["secrets"] / "sudocloud.json", {
+        "origin": origin,
+        "access_token": data.get("access_token"),
+        "refresh_token": data.get("refresh_token"),
+        "user_id": (data.get("localRuntime") or {}).get("userId"),
+        "organization_id": (data.get("localRuntime") or {}).get("organizationId"),
+        "saved_at": hc.utc_now(),
+    })
 
 
 def saved_cloud_runtime(p: dict[str, Path], origin: str) -> dict | None:
@@ -234,27 +357,33 @@ def saved_cloud_runtime(p: dict[str, Path], origin: str) -> dict | None:
         return None
     token = saved["access_token"]
     try:
-        data = hc.http_json("GET", f"{origin}/api/v1/client/local-runtime", token=token)
+        data = cloud("GET", origin, "/api/v1/client/local-runtime", token=token)
     except hc.HttpError as err:
         if err.status != 401 or not saved.get("refresh_token"):
             return None
-        try:
-            fresh = hc.http_json("POST", f"{origin}/api/v1/auth/login",
-                                 {"grant_type": "refresh_token", "refresh_token": saved["refresh_token"]})
-        except (hc.HttpError, OSError):
+        fresh = refresh_session(origin, saved["refresh_token"])
+        if not fresh:
             return None
-        fresh = fresh.get("data") or fresh
-        token = fresh.get("access_token")
-        if not token:
-            return None
+        token = fresh["access_token"]
         saved.update(access_token=token, refresh_token=fresh.get("refresh_token") or saved["refresh_token"],
                      saved_at=hc.utc_now())
         hc.write_private_json(p["secrets"] / "sudocloud.json", saved)
-        data = fresh if fresh.get("sudorouter_key") else hc.http_json(
-            "GET", f"{origin}/api/v1/client/local-runtime", token=token)
+        try:
+            data = fresh if fresh.get("sudorouter_key") else cloud(
+                "GET", origin, "/api/v1/client/local-runtime", token=token)
+        except (hc.HttpError, OSError):
+            return None
     except OSError:
         return None
     return {**data, "access_token": token, "refresh_token": saved.get("refresh_token")}
+
+
+def runtime_credentials(origin: str, data: dict) -> dict:
+    if isinstance(data.get("balance_usd"), (int, float)):
+        say(f"SudoCloud 账户余额：${data['balance_usd']:.2f}")
+    return {"api_key": data["sudorouter_key"], "source": "sudocloud", "cloud_origin": origin,
+            "cloud_base_url": data.get("model_service_url"),
+            "cloud_models": data.get("models") or [], "suggested_model": data.get("scode_auto_model")}
 
 
 def obtain_credentials(p: dict[str, Path], lock: dict[str, Any], args) -> dict:
@@ -266,36 +395,26 @@ def obtain_credentials(p: dict[str, Path], lock: dict[str, Any], args) -> dict:
     if not args.relogin and not args.manual_key:
         data = saved_cloud_runtime(p, origin)
         if data and (data.get("localRuntime") or {}).get("status") == "ready" and data.get("sudorouter_key"):
-            say("使用已保存的 SudoCloud 登录，无需再次输入验证码。")
-            return {"api_key": data["sudorouter_key"], "source": "sudocloud", "cloud_origin": origin,
-                    "cloud_base_url": data.get("model_service_url"),
-                    "cloud_models": data.get("models") or [], "suggested_model": data.get("scode_auto_model")}
+            say("使用已保存的 SudoCloud 登录，无需再次登录。")
+            return runtime_credentials(origin, data)
     if args.manual_key:
-        method = 3
-    else:
-        say("")
-        say(f"登录 SudoCloud（{origin}）以获取 SudoRouter Key：")
-        method = choose("请选择", ["已有账号：手机号 + 验证码登录", "新用户：用邀请码注册", "手动粘贴 SudoRouter Key"])
-    if method == 3:
         return {"api_key": ask_secret("SudoRouter Key"), "source": "manual", "cloud_origin": origin}
-    data = phone_login(origin) if method == 1 else phone_register(origin)
-    data = resolve_runtime(origin, data)
-    hc.write_private_json(p["secrets"] / "sudocloud.json", {
-        "origin": origin,
-        "access_token": data.get("access_token"),
-        "refresh_token": data.get("refresh_token"),
-        "user_id": (data.get("localRuntime") or {}).get("userId"),
-        "organization_id": (data.get("localRuntime") or {}).get("organizationId"),
-        "saved_at": hc.utc_now(),
-    })
-    return {
-        "api_key": data["sudorouter_key"],
-        "source": "sudocloud",
-        "cloud_origin": origin,
-        "cloud_base_url": data.get("model_service_url"),
-        "cloud_models": data.get("models") or [],
-        "suggested_model": data.get("scode_auto_model"),
-    }
+    device = bool((cloud_public_config(origin).get("device_authorization") or {}).get("enabled"))
+    say("")
+    say(f"登录 SudoCloud（{origin}）以获取 SudoRouter Key：")
+    if device:
+        method = choose("请选择", ["在浏览器中登录或注册（推荐）", "在终端输入手机号和短信验证码", "手动粘贴 SudoRouter Key"])
+        if method == 3:
+            return {"api_key": ask_secret("SudoRouter Key"), "source": "manual", "cloud_origin": origin}
+        session = device_login(origin) if method == 1 else phone_login(origin)
+    else:
+        method = choose("请选择", ["已有账号：手机号 + 验证码登录", "新用户：用邀请码注册", "手动粘贴 SudoRouter Key"])
+        if method == 3:
+            return {"api_key": ask_secret("SudoRouter Key"), "source": "manual", "cloud_origin": origin}
+        session = phone_login(origin) if method == 1 else phone_register(origin)
+    data = resolve_runtime(origin, session)
+    save_cloud_session(p, origin, data)
+    return runtime_credentials(origin, data)
 
 
 # ── 4. router verification ──────────────────────────────────────────────────
@@ -429,6 +548,10 @@ def write_scode_config(p: dict[str, Path], router: dict, api_key: str, mode: str
         "model": router["default_model"],
         "hooks": {"PreToolUse": [guard]},
         "permissions": {"defaultMode": mode, "allow": read_only_allow_rules()},
+        # The guard hook already limits commands to the ops wrapper. Namespace
+        # isolation would kill its background install jobs (and sudo) when the
+        # control host is also the deployment target, so it is off for this agent.
+        "sandbox": {"namespaceRestrictions": False},
     })
 
 
