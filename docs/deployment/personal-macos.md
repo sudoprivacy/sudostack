@@ -609,3 +609,36 @@ real scoped device task. Check its authenticated result and device evidence.
 Restart the service when it is idle and confirm that it resumes the same
 session. A device boot without a login also requires the private network
 connection to start and become reachable independently of the desktop.
+
+## Device Agent managed by Nexus
+
+Use the same system launchd placement when the Agent's sessions are hosted by
+`nexusd-cluster`. Select an approved Nexus build with managed ACP bootstrap
+support and the matching SudoCode release. A deployment serving a model
+through a Nexus LLM mount also needs the `driver-ai` build feature.
+Stage them as `bin/nexusd-cluster`
+and `bin/scode`. The deployment account must own the runtime, including its
+existing Nexus `data` and `identity` directories, the Agent's `workspace`,
+and a private `run` directory for service logs.
+
+Keep the operator-owned Nexus profile at `config/managed-child.json`. It binds
+the Agent, owner, model, and zone to the child's existing credential bundle.
+Set its launch command to the absolute `bin/scode` path, its arguments to
+`["acp","managed"]`, and its working directory to the absolute workspace
+path. Its TLS endpoint must match the service's loopback bind address.
+
+```sh
+python3 -IB tools/deploy/macos_ops_agent.py --prepare "$runtime" --label "$label" \
+  --managed-daemon-sha256 "$nexus_sha256" --bind 127.0.0.1:2126 > "$plist"
+/usr/bin/plutil -lint "$plist"
+sudo /usr/bin/install -o root -g wheel -m 0644 "$plist" "/Library/LaunchDaemons/$label.plist"
+sudo /bin/launchctl bootstrap system "/Library/LaunchDaemons/$label.plist"
+```
+
+Use a unique service label for this placement. The daemon runs under the device
+account and reopens its original persistent Nexus node. The trusted controller
+opens the managed ACP child through Nexus and retains the durable session ID.
+Check authenticated ACP initialization, recovery of that same session after a
+daemon restart, and the authenticated reply to a real A2A operation before
+declaring the device ready. Verify a boot without a desktop login separately
+when qualifying unattended recovery.

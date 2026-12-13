@@ -1,9 +1,11 @@
-"""Keep the native SudoCode REPL attached to a terminal under launchd."""
+"""Prepare the device's SudoCode or managed Nexus service for launchd."""
 
 import argparse
 import errno
 import fcntl
 import grp
+import hashlib
+from ipaddress import IPv4Address
 import json
 import platform
 import plistlib
@@ -109,8 +111,7 @@ def run():
         return os.waitstatus_to_exitcode(status)
 
 
-def prepare(root, label):
-    """Produce a system LaunchDaemon plist for an already enrolled device."""
+def service_identity(root, label):
     if platform.system() != 'Darwin' or os.getuid() == 0:
         raise ValueError('Prepare the Mac service from the intended non-root device account')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{1,127}', label):
@@ -119,6 +120,34 @@ def prepare(root, label):
     owner = pwd.getpwuid(os.getuid())
     if root.stat().st_uid != owner.pw_uid:
         raise ValueError('The device account must own its runtime')
+    return root, owner
+
+
+def service_spec(root, label, owner, arguments, workdir):
+    return {
+        'Label': label,
+        'ProgramArguments': arguments,
+        'UserName': owner.pw_name,
+        'GroupName': grp.getgrgid(owner.pw_gid).gr_name,
+        'WorkingDirectory': str(workdir),
+        'RunAtLoad': True,
+        'KeepAlive': True,
+        'ThrottleInterval': 20,
+        'ExitTimeOut': 25,
+        'ProcessType': 'Background',
+        'Umask': 0o077,
+        'StandardOutPath': str(root / 'run' / 'launcher.log'),
+        'StandardErrorPath': str(root / 'run' / 'launcher-error.log'),
+        'EnvironmentVariables': {
+            'HOME': owner.pw_dir,
+            'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+        },
+    }
+
+
+def prepare(root, label):
+    """Produce a system LaunchDaemon plist for an already enrolled device."""
+    root, owner = service_identity(root, label)
     config = root / 'config'
     if not (config / 'sudocode.json').is_file():
         raise ValueError('Configure the approved model account before installing the service')
@@ -143,26 +172,49 @@ def prepare(root, label):
     settings = json.loads((config / 'settings.json').read_text())
     if agent.get('credential') != 'ready' or agent.get('name') != settings.get('agentName'):
         raise ValueError('The configured device Agent credential is not ready')
-    spec = {
-        'Label': label,
-        'ProgramArguments': [sys.executable, '-I', '-B', str(launcher)],
-        'UserName': owner.pw_name,
-        'GroupName': grp.getgrgid(owner.pw_gid).gr_name,
-        'WorkingDirectory': str(root / 'workspace'),
-        'RunAtLoad': True,
-        'KeepAlive': True,
-        'ThrottleInterval': 20,
-        'ExitTimeOut': 25,
-        'ProcessType': 'Background',
-        'Umask': 0o077,
-        'StandardOutPath': str(root / 'run' / 'launcher.log'),
-        'StandardErrorPath': str(root / 'run' / 'launcher-error.log'),
-        'EnvironmentVariables': {
-            'HOME': owner.pw_dir,
-            'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-        },
-    }
-    sys.stdout.buffer.write(plistlib.dumps(spec))
+    return service_spec(
+        root, label, owner, [sys.executable, '-I', '-B', str(launcher)], root / 'workspace',
+    )
+
+
+def prepare_managed(root, label, daemon_sha256, bind):
+    """Render one authenticated node over its original, initialized state."""
+    root, owner = service_identity(root, label)
+    address, _, port = bind.rpartition(':')
+    if not IPv4Address(address).is_loopback or not port.isdecimal() or not 0 < int(port) < 65536:
+        raise ValueError('The managed node requires a numeric IPv4 loopback address and port')
+    daemon = root / 'bin' / 'nexusd-cluster'
+    scode = root / 'bin' / 'scode'
+    profile = root / 'config' / 'managed-child.json'
+    data, identity, workspace = (root / name for name in ('data', 'identity', 'workspace'))
+    for path in (root, daemon, scode, profile, data, identity, workspace, root / 'run'):
+        if path.resolve(strict=True) != path or path.stat().st_uid != owner.pw_uid:
+            raise ValueError(f'Managed service path must belong to the device account: {path}')
+        if path.stat().st_mode & 0o022:
+            raise ValueError(f'Managed service path is writable by another account: {path}')
+    with daemon.open('rb') as binary:
+        observed_digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+    if not re.fullmatch(r'[a-f0-9]{64}', daemon_sha256) or observed_digest != daemon_sha256:
+        raise ValueError('Nexus executable checksum mismatch')
+    subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(daemon)],
+                   check=True, capture_output=True, timeout=10)
+    for path in (data / '.node_id', data / 'tls' / 'ca.pem',
+                 data / 'root' / 'raft' / 'raft.redb', data / 'metastore.redb',
+                 identity / 'identity.json'):
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError(f'Original Nexus state is required: {path}')
+    binding = json.loads(profile.read_text())
+    launch = binding.get('launch') or {}
+    if (launch.get('cmd'), launch.get('args'), launch.get('cwd')) != (
+        str(scode), ['acp', 'managed'], str(workspace),
+    ) or (binding.get('connection') or {}).get('endpoint') != f'https://{bind}':
+        raise ValueError('The managed profile must use this runtime and authenticated loopback endpoint')
+    spec = service_spec(root, label, owner, [
+        str(daemon), '--data-dir', str(data), '--identity-dir', str(identity),
+        '--bind-addr', bind, '--advertise-addr', bind,
+    ], workspace)
+    spec['EnvironmentVariables']['NEXUS_MANAGED_CHILD_PROFILE'] = str(profile)
+    return spec
 
 
 def main():
@@ -171,9 +223,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepare', type=Path, required=True, metavar='RUNTIME')
     parser.add_argument('--label', required=True)
+    parser.add_argument('--managed-daemon-sha256')
+    parser.add_argument('--bind', default='127.0.0.1:2126')
     args = parser.parse_args()
     try:
-        prepare(args.prepare, args.label)
+        if args.managed_daemon_sha256:
+            spec = prepare_managed(args.prepare, args.label, args.managed_daemon_sha256, args.bind)
+        else:
+            spec = prepare(args.prepare, args.label)
+        sys.stdout.buffer.write(plistlib.dumps(spec))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         parser.exit(1, f'{exc}\n')
     return 0
