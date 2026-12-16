@@ -80,6 +80,17 @@ principal and must not expose its RPC as an end-user API. The component uses
 the official SDK for native `Call` and `NexusSessionTransport`; it implements no
 ACP engine, mailbox codec, runtime provisioning or credential authority.
 
+### Applied egress policy
+
+Require the `egress.assert` transport operation when a managed model needs
+enforced egress policy. The private frame uses `type: "egress"`, the usual
+correlation ID, `modelMount`, and a `payload` JSON string containing the desired
+policy from the deployment authority. The controller reads applied status
+from its existing delegated Nexus connection. It requires the same revision,
+mode, switch, and mount scope. An enabled policy must cover the selected model mount.
+A successful assertion returns an empty result. It grants no model action and
+changes no policy.
+
 ### Original session mailbox
 
 The same private connection accepts `session` frames. Local correlation IDs

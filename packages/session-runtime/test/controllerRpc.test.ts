@@ -3,6 +3,7 @@ import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { test, type TestContext } from 'node:test'
 import { NexusVfsClient, NexusZoneApiClient } from '@nexus-ai-fs/vfs-client'
+import { createEgressPolicy } from '@sudo/egress-policy'
 
 import { runControllerRpc } from '../src/controllerRpc.js'
 
@@ -76,12 +77,39 @@ void test('private capability inspection uses no issuer or owner connection', { 
   const h = harness(t)
   h.send({ type: 'capabilities' })
   assert.deepEqual(await h.next(), { type: 'capabilities', version: 1,
-    operations: ['call', 'session.open', 'session.send', 'session.receive', 'session.close', 'file.read'] })
+    operations: ['call', 'session.open', 'session.send', 'session.receive', 'session.close', 'file.read', 'egress.assert'] })
   assert.equal(h.issuerConnections(), 0)
   assert.equal(h.reads.length, 0)
   h.input.end()
   assert.equal(await h.finished, true)
   assert.equal(h.runtimeCloses(), 0)
+})
+
+void test('egress admission reads enforcement on the same delegated runtime', { timeout: 5000 }, async t => {
+  const status = { version: 1, revision: 7, enabled: true, mode: 'deny',
+    modelMounts: ['/model'], a2aMounts: ['/outbound'], error: null }
+  let current = status
+  const h = harness(t, async () => JSON.stringify(current))
+  h.send(bootstrap())
+  await h.next()
+  const desired = createEgressPolicy({ revision: 7, enabled: true, mode: 'deny',
+    modelMounts: ['/model'], a2aMounts: ['/outbound'] })
+  const frame = { type: 'egress', modelMount: '/model', payload: JSON.stringify(desired) }
+  h.send({ ...frame, id: 1 })
+  assert.deepEqual(await h.next(), { type: 'result', id: 1, payload: '' })
+  current = { ...status, revision: 6 }
+  h.send({ ...frame, id: 2 })
+  assert.deepEqual(await h.next(), { type: 'error', id: 2, code: 'EGRESS_NOT_READY', isOutcomeUncertain: true })
+  h.send({ ...frame, id: 3, modelMount: '/unguarded' })
+  assert.deepEqual(await h.next(), { type: 'error', id: 3, code: 'EGRESS_NOT_READY', isOutcomeUncertain: true })
+  current = { ...status, revision: 8, enabled: false }
+  h.send({ ...frame, id: 4, payload: JSON.stringify({ ...desired, revision: 8, enabled: false }) })
+  assert.deepEqual(await h.next(), { type: 'result', id: 4, payload: '' })
+  assert.deepEqual(h.calls, Array.from({ length: 3 }, () => ({
+    method: 'egress_gate.get_policy_status_v1', payload: '{}', authToken: '',
+  })))
+  h.input.end()
+  assert.equal(await h.finished, true)
 })
 
 void test('inspection can precede the same original owner bootstrap', { timeout: 5000 }, async t => {

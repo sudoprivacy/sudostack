@@ -3,6 +3,7 @@ import type { Readable, Writable } from 'node:stream'
 import { connectSessionRuntime, type SessionConnectionConfig, type SessionRuntimeConnection } from './index.js'
 import { ControllerSessionMailbox, SessionReceiveBusy } from './mailbox.js'
 import type { SessionRpcMessage } from '@nexus-ai-fs/vfs-client'
+import { parseEgressPolicy, policyApplicationStatus, readEgressPolicyStatus } from '@sudo/egress-policy'
 
 const MAX_FRAME_BYTES = 8 * 1024 * 1024
 const MAX_CALLS = 16
@@ -10,7 +11,7 @@ const decoder = new TextDecoder('utf-8', { fatal: true })
 
 /** Private transport operations, not native capabilities or access grants. */
 export const CONTROLLER_OPERATIONS = [
-  'call', 'session.open', 'session.send', 'session.receive', 'session.close', 'file.read',
+  'call', 'session.open', 'session.send', 'session.receive', 'session.close', 'file.read', 'egress.assert',
 ] as const
 
 interface Call {
@@ -31,6 +32,13 @@ interface FileRead {
   type: 'read'
   id: number
   path: string
+}
+
+interface EgressCheck {
+  type: 'egress'
+  id: number
+  modelMount: string
+  payload: string
 }
 
 class FileReadUnavailable extends Error {}
@@ -107,11 +115,17 @@ function boot(value: unknown): { ownerId: string; config: SessionConnectionConfi
   }
 }
 
-function call(value: unknown): Call | SessionOperation | FileRead {
+function call(value: unknown): Call | SessionOperation | FileRead | EgressCheck {
   if (object(value) && value.type === 'read') {
     if (!keys(value, ['type', 'id', 'path']) || !Number.isSafeInteger(value.id) ||
       (value.id as number) < 1 || !text(value.path)) throw new Error('Invalid file read')
     return value as unknown as FileRead
+  }
+  if (object(value) && value.type === 'egress') {
+    if (!keys(value, ['type', 'id', 'modelMount', 'payload']) || !Number.isSafeInteger(value.id) ||
+      (value.id as number) < 1 || !text(value.modelMount, 1024) || typeof value.payload !== 'string' ||
+      Buffer.byteLength(value.payload) > 1024 * 1024) throw new Error('Invalid egress check')
+    return value as unknown as EgressCheck
   }
   if (!object(value) || !['call', 'session'].includes(value.type as string) ||
     !keys(value, ['type', 'id', value.type === 'call' ? 'method' : 'operation', 'payload']) ||
@@ -123,6 +137,17 @@ function call(value: unknown): Call | SessionOperation | FileRead {
     throw new Error('Invalid controller call')
   }
   return value as unknown as Call | SessionOperation
+}
+
+async function checkEgress(client: SessionRuntimeConnection['client'], request: EgressCheck): Promise<void> {
+  const policy = parseEgressPolicy(JSON.parse(request.payload) as unknown)
+  if (policy.enabled && !policy.modelMounts.includes(request.modelMount)) {
+    throw new Error('The selected model mount is outside the configured policy')
+  }
+  const actual = await readEgressPolicyStatus(client, '')
+  if (actual.error !== null || policyApplicationStatus(policy, actual).state !== 'applied') {
+    throw new Error('The selected model policy is not applied')
+  }
 }
 
 /** Retain only the native structured error needed for exact controller recovery.
@@ -184,6 +209,9 @@ export async function runControllerRpc(input: Readable, output: Writable): Promi
           // access and deployment bearer overrides have no IPC surface.
           if (request.type === 'call') {
             result = await client.call(request.method, request.payload, '')
+          } else if (request.type === 'egress') {
+            await checkEgress(client, request)
+            result = ''
           } else if (request.type === 'read') {
             const content = await client.read(request.path, '')
             if (!Buffer.isBuffer(content) || content.length > 4 * 1024 * 1024) {
@@ -212,6 +240,10 @@ export async function runControllerRpc(input: Readable, output: Writable): Promi
             }
           }
         } catch (error) {
+          if (request.type === 'egress') {
+            await send(output, { type: 'error', id: request.id, code: 'EGRESS_NOT_READY', isOutcomeUncertain: true })
+            return
+          }
           if (error instanceof FileReadUnavailable) {
             await send(output, { type: 'error', id: request.id, code: 'RESULT_UNAVAILABLE', isOutcomeUncertain: true })
             return
