@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import grpc from '@grpc/grpc-js'
 import { NexusVfsClient, SessionCodec, userRuntimeServerName, type NexusSessionEndpoint } from '@nexus-ai-fs/vfs-client'
+import { createEgressPolicy } from '@sudo/egress-policy'
 
 import { connectSessionRuntime } from '../src/index.js'
 import { serve, testAuthority } from './helpers/tls.js'
@@ -108,7 +109,7 @@ void test('a runtime with another owner server name fails the real TLS handshake
   assert.equal(runtimeRequests, 1, 'The Alice-target connection must not reach the Bob runtime')
 })
 
-void test('private controller uses actual delegated mTLS for Call, mailbox and file reads', { timeout: 30_000 }, async t => {
+void test('private controller uses actual delegated mTLS for calls, policy, mailbox and files', { timeout: 30_000 }, async t => {
   const { ca, issue } = testAuthority()
   const operator = issue('operator', [{ type: 6, value: 'nexus://agent/moss' }])
   const issuer = issue('issuer', [{ type: 2, value: 'issuer.test' }])
@@ -124,6 +125,9 @@ void test('private controller uses actual delegated mTLS for Call, mailbox and f
     },
   })
   let calls = 0
+  let policyReads = 0
+  const policyStatus = { version: 1, revision: 7, enabled: true, mode: 'deny' as const,
+    modelMounts: ['/real-model'], a2aMounts: [], error: null }
   const snapshot = { session_id: '19.3', owner_id: 'alice', agent_id: 'moss-alice',
     durable_session_id: 'history-original', workspace_path: '/proc/19.3/workspace/', state: 'ready',
     session_endpoint: { protocol: 'acp-mailbox/1', channel_id: 'channel-original',
@@ -178,9 +182,15 @@ void test('private controller uses actual delegated mTLS for Call, mailbox and f
       callback(null, {})
     },
     Call(call: grpc.ServerUnaryCall<{ method: string; payload: Buffer; auth_token: string }, unknown>, callback: grpc.sendUnaryData<unknown>) {
-      calls++
       assert.equal(call.request.auth_token, '')
       assert.deepEqual(call.getAuthContext().sslPeerCertificate?.raw, new X509Certificate(delegated.cert).raw)
+      if (call.request.method === 'egress_gate.get_policy_status_v1') {
+        policyReads++
+        assert.deepEqual(JSON.parse(call.request.payload.toString('utf8')), {})
+        callback(null, { payload: Buffer.from(JSON.stringify(policyStatus)) })
+        return
+      }
+      calls++
       assert.equal(call.request.method, 'managed_agent.get_session_v1')
       const params = JSON.parse(call.request.payload.toString('utf8')) as { session_id: string; owner_id?: string }
       assert.equal(params.session_id, '19.3')
@@ -216,8 +226,9 @@ void test('private controller uses actual delegated mTLS for Call, mailbox and f
   }
   child.stdin.write(JSON.stringify({ type: 'capabilities' }) + '\n')
   assert.deepEqual(await next(), { type: 'capabilities', version: 1,
-    operations: ['call', 'session.open', 'session.send', 'session.receive', 'session.close', 'file.read'] })
+    operations: ['call', 'session.open', 'session.send', 'session.receive', 'session.close', 'file.read', 'egress.assert'] })
   assert.equal(calls, 0)
+  assert.equal(policyReads, 0)
   assert.equal(fileReads, 0)
   child.stdin.write(JSON.stringify({ type: 'connect', version: 1, ownerId: 'alice',
     config: { endpoint: issuerEndpoint, runtimeEndpoint, tls } }) + '\n')
@@ -261,6 +272,13 @@ void test('private controller uses actual delegated mTLS for Call, mailbox and f
   assert.equal(fileReads, 3, 'A failed read is not retried')
   assert.equal(calls, 2, 'Typed reads do not use a generic Call alias')
   assert.equal(mailboxWrites, 2, 'Read reconciliation submits no new native input')
+  const desired = createEgressPolicy({ revision: 7, enabled: true, mode: 'deny',
+    modelMounts: ['/real-model'], a2aMounts: [] })
+  child.stdin.write(JSON.stringify({ type: 'egress', id: 10, modelMount: '/real-model',
+    payload: JSON.stringify(desired) }) + '\n')
+  assert.deepEqual(await next(), { type: 'result', id: 10, payload: '' })
+  assert.equal(policyReads, 1)
+  assert.equal(mailboxWrites, 2)
   const exited = new Promise<number | null>(resolve => child.once('exit', resolve))
   child.stdin.end()
   assert.equal(await exited, 0)
