@@ -167,7 +167,12 @@ for t in curl tar sha256sum; do kv "has_$t" "$(command -v $t >/dev/null && echo 
 if command -v ss >/dev/null; then kv port_busy "$(ss -ltnH 2>/dev/null | awk '{print $4}' | grep -c ":$PORT\$")"; fi
 kv router_http "$(curl -s -o /dev/null -m 10 -w '%{http_code}' "$ROUTER/models")"
 kv github_http "$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://github.com)"
-kv existing_install "$( [ -e "$INSTALL_DIR/current" ] && echo yes || echo no)"
+if [ "$(id -u)" = 0 ]; then S=; else S="sudo -n "; fi
+kv existing_install "$( $S test -e "$INSTALL_DIR/current" 2>/dev/null && echo yes || echo no)"
+kv installed_version "$( $S sed -n 's/^MOSSWORK_RELEASE_TAG=//p' "$INSTALL_DIR/.env" 2>/dev/null | head -1)"
+kv installed_port "$( $S sed -n 's/^MOSSWORK_PORT=//p' "$INSTALL_DIR/.env" 2>/dev/null | head -1)"
+kv docker_root_free_kb "$(df -Pk /var/lib/docker 2>/dev/null | awk 'NR==2{print $4}')"
+kv primary_ipv4 "$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)"
 kv time_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 """
 
@@ -203,10 +208,15 @@ def evaluate(facts: dict[str, str], lock: dict[str, Any], port: int,
         if facts.get(f"has_{tool}") != "yes":
             add(f"工具 {tool}", "fail", "缺失")
     mem_gb = int(facts.get("mem_kb") or 0) / 1024 / 1024
-    add("内存", "ok" if mem_gb >= 8 else "warn", f"{mem_gb:.1f} GiB（建议 ≥ 8 GiB）")
-    disk_gb = int(facts.get("disk_free_kb") or 0) / 1024 / 1024
-    add("磁盘", "ok" if disk_gb >= 30 else ("warn" if disk_gb >= 15 else "fail"),
-        f"/opt 可用 {disk_gb:.0f} GiB（建议 ≥ 30 GiB）")
+    rec_mem = int(lock["mosswork"].get("requirements", {}).get("recommendedMemoryGiB", 8))
+    add("内存", "ok" if mem_gb >= rec_mem else "warn", f"{mem_gb:.1f} GiB（建议 ≥ {rec_mem} GiB）")
+    req = lock["mosswork"].get("requirements", {})
+    min_disk, rec_disk = int(req.get("minDiskGiB", 20)), int(req.get("recommendedDiskGiB", 40))
+    free_kb = [int(v) for v in (facts.get("disk_free_kb"), facts.get("docker_root_free_kb")) if (v or "").isdigit()]
+    disk_gb = min(free_kb) / 1024 / 1024 if free_kb else 0
+    add("磁盘", "ok" if disk_gb >= rec_disk else ("warn" if disk_gb >= min_disk else "fail"),
+        f"/opt 和 Docker 数据目录可用 {disk_gb:.0f} GiB（建议 ≥ {rec_disk} GiB，最少 {min_disk} GiB；"
+        f"安装包约 {req.get('downloadGiB', 4)} GiB，导入后镜像更大）")
     if facts.get("port_busy", "0") not in ("", "0") and facts.get("existing_install") != "yes":
         add("端口", "warn", f"{port} 已被占用，需要换一个端口")
     router = facts.get("router_http", "000")
@@ -215,8 +225,20 @@ def evaluate(facts: dict[str, str], lock: dict[str, Any], port: int,
     gh = facts.get("github_http", "000")
     add("下载源连通", "ok" if gh.startswith(("2", "3")) else "fail", f"github.com → HTTP {gh}")
     if facts.get("existing_install") == "yes":
-        add("已有安装", "warn", f"{lock['mosswork']['installDir']} 已存在 Mosswork，安装时需加 --upgrade 或换目录")
+        installed = facts.get("installed_version") or "未知版本"
+        wanted = lock["mosswork"]["version"]
+        if installed == wanted:
+            add("已有安装", "ok", f"{lock['mosswork']['installDir']} 已安装 Mosswork {installed}（与锁定版本一致，可直接 ops mosswork-adopt 接管）")
+        elif version_tuple(installed) and version_tuple(installed) < version_tuple(wanted):
+            add("已有安装", "warn", f"{lock['mosswork']['installDir']} 已安装 Mosswork {installed}，可升级到 {wanted}（ops mosswork-upgrade）")
+        else:
+            add("已有安装", "fail", f"{lock['mosswork']['installDir']} 已安装 Mosswork {installed}，不是本向导支持升级的版本（锁定 {wanted}）")
     return checks
+
+
+def version_tuple(tag: str) -> tuple[int, ...] | None:
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", (tag or "").strip())
+    return tuple(int(x) for x in match.groups()) if match else None
 
 
 def act_inspect(p, a) -> dict[str, Any]:
@@ -238,7 +260,10 @@ def act_inspect(p, a) -> dict[str, Any]:
     out("结论：" + ("可以部署。" if not blocking else f"有 {len(blocking)} 项不满足，需先处理。"))
     if not blocking:
         target["is_root"] = facts.get("sudo") == "root"
-        target["inspected"] = {"arch": facts.get("arch"), "docker": facts.get("docker_running") == "yes"}
+        target["inspected"] = {"arch": facts.get("arch"), "docker": facts.get("docker_running") == "yes",
+                               "primary_ipv4": facts.get("primary_ipv4") or None,
+                               "installed_version": facts.get("installed_version") or None,
+                               "installed_port": facts.get("installed_port") or None}
         hc.write_private_json(p["target"], target)
     return {"facts": facts, "checks": checks, "deployable": not blocking, "_ok": not blocking}
 
@@ -303,7 +328,7 @@ def act_job_status(p, a) -> dict[str, Any]:
     if state == "running":
         out(f"\n仍在进行。稍后运行：ops job-status {a.name} --wait {MAX_WAIT}")
     done_ok = state == "finished" and rc == 0
-    if done_ok and a.name == "mosswork-install":
+    if done_ok and a.name in ("mosswork-install", "mosswork-upgrade"):
         target = require_target(p)
         pending = target.get("mosswork_pending")
         if pending:
@@ -348,21 +373,156 @@ def act_mosswork_install(p, a) -> dict[str, Any]:
     except OSError:
         raise OpsError("监听地址无效") from None
     sudo = hc.sudo_prefix(target)
-    extra = " --upgrade" if a.upgrade else ""
-    script = (
+    script = installer_script(mw, sudo, f"--port {port} --bind {shlex.quote(a.bind)}")
+    target["mosswork_pending"] = {"version": mw["version"], "port": port, "bind": a.bind, "installDir": mw["installDir"]}
+    hc.write_private_json(p["target"], target)
+    state = start_job(p, target, "mosswork-install", script)
+    out(f"Mosswork {mw['version']} 安装任务：{state}（端口 {port}，监听 {a.bind}）。")
+    out(f"首次安装需要下载约 {mw.get('requirements', {}).get('downloadGiB', 4)} GiB。"
+        f"运行 ops job-status mosswork-install --wait {MAX_WAIT} 查看进度。")
+    return {"job": "mosswork-install", "state": state, "port": port, "bind": a.bind, "_receipt": False}
+
+
+def installer_script(mw: dict[str, Any], sudo: str, args: str) -> str:
+    """Download the pinned installer, check its digest, and run it for the pinned version."""
+    return (
         "set -euo pipefail\n"
         'cd "$(mktemp -d)"\n'
         f"curl -fsSL --retry 3 -o install-moss-server.sh {shlex.quote(mw['installerUrl'])}\n"
         f"echo '{mw['installerSha256']}  install-moss-server.sh' | sha256sum -c -\n"
         f"{sudo}bash install-moss-server.sh --version {shlex.quote(mw['version'])} "
-        f"--install-dir {shlex.quote(mw['installDir'])} --port {port} --bind {shlex.quote(a.bind)}{extra}\n"
+        f"--install-dir {shlex.quote(mw['installDir'])} {args}\n"
     )
-    target["mosswork_pending"] = {"version": mw["version"], "port": port, "bind": a.bind, "installDir": mw["installDir"]}
+
+
+INSTALLED = r"""
+if [ "$(id -u)" = 0 ]; then S=; else S="sudo -n "; fi
+$S test -e "$INSTALL_DIR/current" || { echo "state=missing"; exit 0; }
+echo "state=present"
+$S sed -n -e 's/^\(MOSSWORK_RELEASE_TAG\|MOSSWORK_PORT\|MOSSWORK_BIND_ADDRESS\|MOSSWORK_ENTERPRISE_PORT\|MOSSWORK_ENTERPRISE_LAN_HOST\|MOSSWORK_ENTERPRISE_ORIGIN\|MOSSWORK_COMPANY_URL\)=/\1=/p' "$INSTALL_DIR/.env"
+"""
+
+
+def installed_mosswork(p, target, install_dir: str) -> dict[str, str] | None:
+    """Read the deployed release and its network settings from the install directory."""
+    proc = remote(p, target, f"INSTALL_DIR={shlex.quote(install_dir)}\n" + INSTALLED, timeout=60)
+    values = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+    if values.get("state") != "present":
+        return None
+    return {k: v.strip().strip('"') for k, v in values.items()}
+
+
+def act_mosswork_adopt(p, a) -> dict[str, Any]:
+    """Take over a Mosswork already installed at the pinned version (for example by an earlier run)."""
+    target = require_target(p)
+    mw = hc.load_lock(RUNTIME)["mosswork"]
+    found = installed_mosswork(p, target, mw["installDir"])
+    if not found:
+        raise OpsError(f"{mw['installDir']} 下没有 Mosswork 安装。")
+    if found.get("MOSSWORK_RELEASE_TAG") != mw["version"]:
+        raise OpsError(f"已安装 {found.get('MOSSWORK_RELEASE_TAG') or '未知版本'}，与锁定版本 {mw['version']} 不同；"
+                       "请先运行 ops mosswork-upgrade。")
+    target["mosswork"] = {"version": mw["version"], "port": int(found.get("MOSSWORK_PORT") or mw["defaultPort"]),
+                          "bind": found.get("MOSSWORK_BIND_ADDRESS") or "0.0.0.0", "installDir": mw["installDir"]}
+    target.pop("mosswork_pending", None)
     hc.write_private_json(p["target"], target)
-    state = start_job(p, target, "mosswork-install", script)
-    out(f"Mosswork {mw['version']} 安装任务：{state}（端口 {port}，监听 {a.bind}）。")
-    out(f"首次安装需要下载约数 GB 镜像。运行 ops job-status mosswork-install --wait {MAX_WAIT} 查看进度。")
-    return {"job": "mosswork-install", "state": state, "port": port, "bind": a.bind, "_receipt": False}
+    out(f"已接管 {mw['installDir']} 的 Mosswork {mw['version']}（端口 {target['mosswork']['port']}）。")
+    return {"version": mw["version"], "port": target["mosswork"]["port"]}
+
+
+UPGRADE_BACKUP = r"""
+umask 077
+backups={backups}
+{sudo}install -d -m 700 "$backups"
+need_kb=$({sudo}du -sk {install_dir} | awk '{{print $1}}')
+free_kb=$(df -Pk "$backups" | awk 'NR==2{{print $4}}')
+[ "$free_kb" -gt "$need_kb" ] || {{ echo "备份空间不足：需要约 $((need_kb/1024)) MiB，可用 $((free_kb/1024)) MiB" >&2; exit 1; }}
+archive="$backups/moss-server-$(date +%Y%m%d-%H%M%S).tar.gz"
+{sudo}bash {install_dir}/stop.sh
+trap '{sudo}bash {install_dir}/start.sh' EXIT
+project=$({sudo}sed -n 's/^MOSSWORK_PROJECT_NAME=//p' {install_dir}/.env | head -1)
+volume=$({sudo}docker volume inspect -f '{{{{.Mountpoint}}}}' "${{project:-moss-server}}_enterprise_workspaces" 2>/dev/null || true)
+{sudo}tar -C {parent} -czf "$archive" {name}
+if [ -n "$volume" ]; then {sudo}tar -C "$volume" -czf "${{archive%.tar.gz}}-enterprise-workspaces.tar.gz" .; fi
+{sudo}bash {install_dir}/start.sh
+trap - EXIT
+echo "backup=$archive"
+"""
+
+
+def act_mosswork_upgrade(p, a) -> dict[str, Any]:
+    """Back up the installation (data, keys, settings), then run the pinned installer with --upgrade."""
+    target = require_target(p)
+    mw = hc.load_lock(RUNTIME)["mosswork"]
+    found = installed_mosswork(p, target, mw["installDir"])
+    if not found:
+        raise OpsError(f"{mw['installDir']} 下没有 Mosswork 安装，请使用 ops mosswork-install。")
+    current = found.get("MOSSWORK_RELEASE_TAG") or ""
+    if current == mw["version"]:
+        out(f"已是 {mw['version']}，无需升级。运行 ops mosswork-adopt 接管即可。")
+        return {"skipped": True, "version": current}
+    if not version_tuple(current) or version_tuple(current) > version_tuple(mw["version"]):
+        raise OpsError(f"已安装版本 {current or '未知'} 不能升级到 {mw['version']}。")
+    if current not in mw.get("upgradableFrom", []):
+        out(f"注意：{current} → {mw['version']} 的升级路径未经验证，务必保留备份。")
+    sudo = hc.sudo_prefix(target)
+    install_dir = mw["installDir"].rstrip("/")
+    parent, name = install_dir.rsplit("/", 1)
+    backup = "" if a.skip_backup else UPGRADE_BACKUP.format(
+        sudo=sudo, backups=shlex.quote(a.backup_dir), install_dir=shlex.quote(install_dir),
+        parent=shlex.quote(parent or "/"), name=shlex.quote(name))
+    script = backup + installer_script(mw, sudo, "--upgrade")
+    port = int(found.get("MOSSWORK_PORT") or mw["defaultPort"])
+    target["mosswork_pending"] = {"version": mw["version"], "port": port,
+                                  "bind": found.get("MOSSWORK_BIND_ADDRESS") or "0.0.0.0",
+                                  "installDir": mw["installDir"], "upgradedFrom": current}
+    hc.write_private_json(p["target"], target)
+    state = start_job(p, target, "mosswork-upgrade", script)
+    out(f"Mosswork {current} → {mw['version']} 升级任务：{state}。"
+        + ("已跳过备份。" if a.skip_backup else f"升级前会停止服务并把安装目录完整备份到 {a.backup_dir}（数据库、密钥、配置）。"))
+    out(f"运行 ops job-status mosswork-upgrade --wait {MAX_WAIT} 查看进度。")
+    return {"job": "mosswork-upgrade", "state": state, "from": current, "to": mw["version"], "_receipt": False}
+
+
+CONSOLE_HOST = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+def console_host(target, inspected: dict[str, Any] | None) -> str | None:
+    """The host employees' browsers use to reach the deployment."""
+    if target.get("mode") == "local":
+        return (inspected or {}).get("primary_ipv4")
+    return target.get("host")
+
+
+def act_console_configure(p, a) -> dict[str, Any]:
+    """Point the Enterprise console's sign-in at the address users open (HTTP intranet access)."""
+    target = require_target(p)
+    info = mosswork_info(target)
+    found = installed_mosswork(p, target, info["installDir"]) or {}
+    console_port = int(found.get("MOSSWORK_ENTERPRISE_PORT") or 8780)
+    if found.get("MOSSWORK_ENTERPRISE_ORIGIN") or found.get("MOSSWORK_COMPANY_URL", "").startswith("https://"):
+        out("企业控制台已配置 HTTPS 入口，保持现有设置。")
+        return {"changed": False, "origin": found.get("MOSSWORK_ENTERPRISE_ORIGIN") or found.get("MOSSWORK_COMPANY_URL")}
+    if (found.get("MOSSWORK_BIND_ADDRESS") or info.get("bind")) == "127.0.0.1":
+        out("Mosswork 只监听 127.0.0.1，企业控制台需要通过反向代理访问，跳过。")
+        return {"changed": False}
+    host = (a.host or console_host(target, target.get("inspected")) or "").strip()
+    if not host or not CONSOLE_HOST.match(host):
+        raise OpsError("无法确定用户浏览器访问的主机地址，请用 --host 指定（IP 或主机名）。")
+    if found.get("MOSSWORK_ENTERPRISE_LAN_HOST") == host:
+        out(f"企业控制台已使用 http://{host}:{console_port}，无需修改。")
+        return {"changed": False, "url": f"http://{host}:{console_port}"}
+    sudo = hc.sudo_prefix(target)
+    env = shlex.quote(info["installDir"].rstrip("/") + "/.env")
+    script = (
+        "set -euo pipefail\n"
+        f"{sudo}sed -i '/^MOSSWORK_ENTERPRISE_LAN_HOST=/d' {env}\n"
+        f"echo 'MOSSWORK_ENTERPRISE_LAN_HOST={host}' | {sudo}tee -a {env} >/dev/null\n"
+        f"{sudo}bash {shlex.quote(info['installDir'].rstrip('/') + '/start.sh')}\n"
+    )
+    remote(p, target, script, timeout=600)
+    out(f"企业控制台入口：http://{host}:{console_port}（登录跳转 http://{host}:{info['port']}）。")
+    return {"changed": True, "url": f"http://{host}:{console_port}"}
 
 
 # ── Mosswork API access ─────────────────────────────────────────────────────
@@ -491,14 +651,26 @@ def act_healthcheck(p, a) -> dict[str, Any]:
                 direct = True
         except OSError:
             direct = False
+    found = installed_mosswork(p, target, info["installDir"]) or {}
+    console_port = int(found.get("MOSSWORK_ENTERPRISE_PORT") or 8780)
+    probe = remote(p, target, f"curl -s -o /dev/null -m 20 -w '%{{http_code}}' http://127.0.0.1:{console_port}/health/ready",
+                   check=False, timeout=60)
+    console_ready = probe.stdout.strip() == "200"
+    console_host_name = found.get("MOSSWORK_ENTERPRISE_LAN_HOST")
+    console_url = (found.get("MOSSWORK_ENTERPRISE_ORIGIN")
+                   or (f"http://{console_host_name}:{console_port}" if console_host_name else None))
     out(f"Mosswork 服务：正常（管理员可登录）")
     out(f"模型调用测试（{active.get('provider_name')}/{active.get('model')}）：{'通过' if ok else '失败'}")
     if not ok:
         out("  详情：" + json.dumps(test, ensure_ascii=False)[:400])
     out(f"访问地址：{url}" + ("" if direct in (None, True) else "（本机无法直连该端口，需开放防火墙或使用反向代理）"))
+    out(f"企业控制台：{'正常' if console_ready else '未就绪'}"
+        + (f"，地址 {console_url}（用同一个管理员账号点「企业统一登录」）" if console_url
+           else "；尚未设置访问地址，运行 ops console-configure"))
     out(f"管理员账号：{creds['username']}；密码保存在 {p['secrets'] / 'mosswork-admin.json'}，"
         "请用户自己查看（cat），首次登录后修改密码。")
-    return {"url": url, "direct_reachable": direct, "model_test": test, "_ok": ok}
+    return {"url": url, "direct_reachable": direct, "model_test": test, "console_ready": console_ready,
+            "console_url": console_url, "_ok": ok and console_ready}
 
 
 def act_status(p, a) -> dict[str, Any]:
@@ -550,7 +722,12 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("mosswork-install")
     s.add_argument("--port")
     s.add_argument("--bind", default="0.0.0.0")
-    s.add_argument("--upgrade", action="store_true")
+    sub.add_parser("mosswork-adopt")
+    s = sub.add_parser("mosswork-upgrade")
+    s.add_argument("--backup-dir", default="/srv/moss-server-backups")
+    s.add_argument("--skip-backup", action="store_true")
+    s = sub.add_parser("console-configure")
+    s.add_argument("--host")
     s = sub.add_parser("job-status")
     s.add_argument("name")
     s.add_argument("--wait", default="0")
@@ -570,6 +747,9 @@ HANDLERS: dict[str, Callable[[Any, Any], dict[str, Any]]] = {
     "inspect": act_inspect,
     "docker-install": act_docker_install,
     "mosswork-install": act_mosswork_install,
+    "mosswork-adopt": act_mosswork_adopt,
+    "mosswork-upgrade": act_mosswork_upgrade,
+    "console-configure": act_console_configure,
     "job-status": act_job_status,
     "mosswork-configure": act_mosswork_configure,
     "healthcheck": act_healthcheck,

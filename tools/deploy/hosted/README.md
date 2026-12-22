@@ -62,12 +62,15 @@ macOS 上可以直接双击 `Start.command`。控制端需要 macOS 或 Linux，
 |---|---|
 | `status` | 当前目标、模型、Mosswork 状态和最近的操作 |
 | `authorize` | `--local`，或 `--host/--user/--port`（第一次调用返回指纹）加 `--fingerprint`（确认后写入 known_hosts、安装部署公钥） |
-| `inspect` | 检查系统、架构、sudo、Docker 安装和服务状态、内存、磁盘、端口、SudoRouter 和 GitHub 的连通性 |
+| `inspect` | 检查系统、架构、sudo、Docker 安装和服务状态、内存、磁盘（`/opt` 和 Docker 数据目录）、端口、SudoRouter 和 GitHub 的连通性，以及已有安装的版本 |
 | `docker-install [--mirror aliyun]` | 用 get.docker.com 在后台安装 |
-| `mosswork-install [--port] [--bind] [--upgrade]` | 下载锁定版本的 `install-moss-server.sh`，校验 SHA256 后在后台执行 |
+| `mosswork-install [--port] [--bind]` | 全新安装：下载锁定版本的 `install-moss-server.sh`，校验 SHA256 后在后台执行 |
+| `mosswork-adopt` | 接管目标机上已安装的、与锁定版本相同的 Mosswork |
+| `mosswork-upgrade [--backup-dir] [--skip-backup]` | 升级已有安装：停服务，把安装目录和企业控制台工作区卷备份到 `/srv/moss-server-backups`，再用锁定版本的安装脚本加 `--upgrade` 执行（保留端口、监听地址和密钥） |
 | `job-status <任务> --wait 90` | 后台任务的状态和日志尾部 |
 | `mosswork-configure [--model] [--all-models]` | 通过 SSH 隧道调用 Mosswork 管理 API：创建或更新 `sudorouter` 模型服务（`kind=openai`），设置默认模型 |
-| `healthcheck` | 验证管理员登录，调用 `/api/admin/providers/{id}/test` 做一次真实模型调用，并给出访问地址 |
+| `console-configure [--host]` | 把企业控制台（8780）的访问和登录地址设为用户浏览器使用的主机（`MOSSWORK_ENTERPRISE_LAN_HOST`），重启服务。已配置 HTTPS 入口时不改动 |
+| `healthcheck` | 验证管理员登录，调用 `/api/admin/providers/{id}/test` 做一次真实模型调用，检查企业控制台 `/health/ready`，并给出两个访问地址 |
 | `receipts` | 列出操作回执 |
 
 运行时数据放在 `~/.local/share/sudoprivate/hosted-linux/`（可用 `SUDOPRIVATE_STATE` 覆盖）：

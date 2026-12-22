@@ -1,6 +1,6 @@
 # 部署 runbook：Mosswork Server（托管 SudoRouter，Linux 单机）
 
-用户输入「开始部署」或类似意思后，按以下步骤推进。用 TodoWrite 建立这 7 个步骤的清单，并随进度更新。
+用户输入「开始部署」或类似意思后，按以下步骤推进。用 TodoWrite 建立这 7 个步骤的清单，并随进度更新。用户要求升级已有的 Mosswork 时，走文末「升级已有安装」。
 
 ## 可用动作
 
@@ -12,10 +12,13 @@
 | `actions/ops authorize --host H --user U [--port P] --fingerprint SHA256:...` | 用户确认指纹后，建立 SSH 授权 | 写入部署公钥 |
 | `actions/ops inspect [--port P]` | 检查系统、架构、权限、Docker、资源、端口、网络（`--port` 是 Mosswork 要使用的端口，默认 8088，**不是 SSH 端口**） | 否 |
 | `actions/ops docker-install [--mirror aliyun]` | 后台安装 Docker 和 Compose | **是** |
-| `actions/ops mosswork-install [--port P] [--bind ADDR] [--upgrade]` | 后台安装 Mosswork Server（版本和校验和已锁定） | **是** |
-| `actions/ops job-status <docker-install或mosswork-install> --wait 90` | 查看后台任务进度 | 否 |
+| `actions/ops mosswork-install [--port P] [--bind ADDR]` | 后台全新安装 Mosswork Server（版本和校验和已锁定） | **是** |
+| `actions/ops mosswork-adopt` | 接管目标机上已安装的、与锁定版本相同的 Mosswork | 否（只记录） |
+| `actions/ops mosswork-upgrade [--skip-backup]` | 后台升级已有的 Mosswork：先停服务、完整备份到 /srv/moss-server-backups，再升级到锁定版本 | **是** |
+| `actions/ops job-status <docker-install / mosswork-install / mosswork-upgrade> --wait 90` | 查看后台任务进度 | 否 |
 | `actions/ops mosswork-configure [--model M] [--all-models]` | 在 Mosswork 中配置 SudoRouter 模型服务和默认模型 | **是** |
-| `actions/ops healthcheck` | 验证 Mosswork 登录和真实模型调用，给出访问地址 | 否 |
+| `actions/ops console-configure [--host H]` | 把企业控制台的访问和登录地址设为用户浏览器使用的地址（会重启服务） | **是** |
+| `actions/ops healthcheck` | 验证 Mosswork 登录、真实模型调用和企业控制台，给出访问地址 | 否 |
 | `actions/ops receipts` | 列出操作回执 | 否 |
 
 开始前先运行一次 `actions/ops status`。如果上次已经完成部分步骤，从未完成的步骤继续，不要重复已成功的修改动作。
@@ -40,16 +43,20 @@
   - 网络不通：请用户检查出口网络或代理。
 - Docker 显示「!」时，进入步骤 3；否则跳过步骤 3。
 - 端口被占用时，请用户换一个端口，之后安装时带上 `--port`。
+- 「已有安装」：
+  - 与锁定版本一致：运行 `mosswork-adopt` 接管，跳过步骤 4、5，从步骤 6 继续（部署方案里说明「沿用已有安装」）。
+  - 版本较旧：告诉用户可以升级，按文末「升级已有安装」处理；不要运行 `mosswork-install`。
+  - ✗：不是本向导能处理的版本，停在这里。
 
 ## 步骤 3：确认部署方案（必须一次性确认）
 
 把以下内容列给用户，并请用户回答「确认执行」：
 - 部署目标和系统信息
-- 将安装：Docker 和 Compose（如需要）、Mosswork Server（版本以 lock 文件为准，安装目录 /opt/moss-server）
-- 监听地址和端口（默认 0.0.0.0:8088），以及外网访问需要用户自己配置 HTTPS 反向代理
+- 将安装：Docker 和 Compose（如需要）、Mosswork Server（版本以 lock 文件为准，安装目录 /opt/moss-server）。Mosswork 包含 PostgreSQL、通信服务、Mosswork 服务和企业控制台四个容器
+- 监听地址和端口：Mosswork 默认 0.0.0.0:8088，企业控制台 8780；外网访问需要用户自己配置 HTTPS 反向代理
 - 模型服务：SudoRouter（地址以 `actions/ops status` 的输出为准），默认模型为向导里选定的模型。默认只启用这一个模型；用户要求时可启用全部可用模型（--all-models）
 - **计费说明**：Mosswork 会使用当前登录用户的 SudoRouter Key，所有员工的模型用量都从这个账户扣费
-- 预计耗时 10 到 30 分钟（主要用于下载镜像），需要约 20 GB 磁盘空间
+- 预计耗时 15 到 40 分钟（主要用于下载约 4 GB 安装包），需要约 40 GB 磁盘空间，建议 8 GB 内存
 
 用户没有明确确认，就不执行任何修改动作。用户确认后，连续执行步骤 4 到 7，中间不再逐项征求同意；只在出现失败或需要偏离方案时停下来。
 
@@ -63,16 +70,30 @@
 
 失败时，总结日志中的关键错误，给出处理建议。
 
-## 步骤 6：配置模型服务
+## 步骤 6：配置模型服务和企业控制台
 
 运行 `mosswork-configure`；用户要求启用全部模型时，加上 `--all-models`。向用户汇报：创建了哪个模型服务、启用了哪些模型、默认模型是哪个。
+
+然后运行 `console-configure`。远程部署时它使用用户给出的主机地址；本机部署时使用本机的内网 IPv4。用户说过员工要用别的地址（例如另一个 IP 或域名）访问时，带上 `--host`。
 
 ## 步骤 7：验收和交付
 
 运行 `healthcheck`，然后向用户交付：
-- Mosswork 访问地址
+- Mosswork 访问地址和企业控制台地址（企业控制台用同一个管理员账号，点「企业统一登录」）
 - 管理员账号，以及密码文件的位置。请用户自己查看密码，并在首次登录后修改密码
-- 下一步做什么：在 Mosswork 中添加员工账号、创建智能体；外网访问需要配置 HTTPS
+- 下一步做什么：在 Mosswork 中添加员工账号；在企业控制台创建、发布智能体并授权给员工；外网访问需要配置 HTTPS
 - 操作回执的位置（`actions/ops receipts`）
 
 最后提醒一句：日常使用请到 Mosswork；以后需要升级或排查问题时，重新运行 Start.command 回到这里。
+
+## 升级已有安装
+
+用户要求升级，或步骤 2 发现较旧的已有安装时：
+1. 先完成步骤 1、2（确定目标、环境检查）。
+2. 向用户说明并请其回答「确认升级」：
+   - 当前版本和目标版本（以 lock 文件为准）
+   - 升级前会**停止 Mosswork 服务**，把安装目录（含数据库、密钥、配置）和企业控制台工作区完整备份到目标机的 /srv/moss-server-backups，需要与安装目录大小相当的可用空间
+   - 升级期间员工无法使用 Mosswork，预计 15 到 40 分钟
+   - 数据库迁移不能回退：出问题时只能用备份在隔离主机上恢复
+3. 用户确认后运行 `mosswork-upgrade`，然后在同一轮内反复运行 `job-status mosswork-upgrade --wait 90`，直到任务结束。用户明确要求不备份时才加 `--skip-backup`。
+4. 成功后依次运行 `mosswork-configure`、`console-configure`、`healthcheck`，按步骤 7 交付，并说明备份文件的位置。
