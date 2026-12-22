@@ -22,8 +22,9 @@ READY = {"os": "Linux", "arch": "x86_64", "sudo": "root", "docker": "Docker 29",
 class FakeRemote:
     """Answers the probes the actions send and records every script."""
 
-    def __init__(self, env: dict[str, str] | None):
+    def __init__(self, env: dict[str, str] | None, console_http: str = "200"):
         self.env = env
+        self.console_http = console_http
         self.scripts: list[str] = []
 
     def __call__(self, p, target, script, **kw):
@@ -33,7 +34,20 @@ class FakeRemote:
                 return SimpleNamespace(stdout="state=missing\n", stderr="", returncode=0)
             body = "state=present\n" + "".join(f"{k}={v}\n" for k, v in self.env.items())
             return SimpleNamespace(stdout=body, stderr="", returncode=0)
+        if "/health/ready" in script:
+            return SimpleNamespace(stdout=self.console_http, stderr="", returncode=0)
         return SimpleNamespace(stdout="200", stderr="", returncode=0)
+
+
+class FakeTunnel:
+    def __init__(self, *a, **kw):
+        self.base = "http://127.0.0.1:18088"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 class LifecycleTest(unittest.TestCase):
@@ -58,6 +72,21 @@ class LifecycleTest(unittest.TestCase):
     def patch(self, name, value):
         self.patched.append((name, getattr(ops, name)))
         setattr(ops, name, value)
+
+    def healthcheck(self, version: str, fake: FakeRemote) -> dict:
+        """Run healthcheck against a local site at `version` whose login and model test succeed."""
+        self.target(mode="local", mosswork={"version": version, "port": 8088, "bind": "0.0.0.0",
+                                            "installDir": "/opt/moss-server"})
+        answers = {"/api/providers/active-model": {"provider_name": "SudoRouter", "model": "m"},
+                   "/api/admin/providers": [{"id": 1, "name": "SudoRouter"}], "/test": {"ok": True}}
+        http_json = hc.http_json
+        hc.http_json = lambda method, url, *a, **kw: next(v for k, v in answers.items() if url.endswith(k))
+        self.addCleanup(setattr, hc, "http_json", http_json)
+        self.patch("remote", fake)
+        self.patch("Tunnel", FakeTunnel)
+        self.patch("mosswork_login", lambda base, creds: "token")
+        self.patch("admin_credentials", lambda p, target, info: {"username": "admin"})
+        return ops.act_healthcheck(self.p, SimpleNamespace())
 
     def target(self, **extra):
         target = {"mode": "ssh", "host": "10.0.0.20", "user": "ops", "port": 22, "is_root": False, **extra}
@@ -156,6 +185,35 @@ class LifecycleTest(unittest.TestCase):
         self.patch("remote", FakeRemote({}))
         with self.assertRaises(ops.OpsError):
             ops.act_console_configure(self.p, SimpleNamespace(host="evil;rm -rf /"))
+
+    def test_release_without_console_is_left_alone(self):
+        self.target(mosswork={"version": "v0.0.11", "port": 8088, "bind": "0.0.0.0", "installDir": "/opt/moss-server"})
+        fake = FakeRemote({"MOSSWORK_RELEASE_TAG": "v0.0.11", "MOSSWORK_PORT": "8088"})
+        self.patch("remote", fake)
+        self.assertEqual(ops.act_console_configure(self.p, SimpleNamespace(host=None))["console"], False)
+        self.assertFalse(any("start.sh" in x or "LAN_HOST=" in x for x in fake.scripts), "no restart, no rewrite")
+
+    def test_healthcheck_passes_on_a_release_without_console(self):
+        fake = FakeRemote({"MOSSWORK_RELEASE_TAG": "v0.0.11", "MOSSWORK_PORT": "8088"}, console_http="000")
+        result = self.healthcheck("v0.0.11", fake)
+        self.assertTrue(result["_ok"])
+        self.assertIsNone(result["console_ready"])
+        self.assertFalse(any("/health/ready" in x for x in fake.scripts), "nothing to probe")
+
+    def test_healthcheck_fails_when_the_console_is_down(self):
+        version = self.lock["mosswork"]["version"]
+        env = {"MOSSWORK_RELEASE_TAG": version, "MOSSWORK_ENTERPRISE_PORT": "8780",
+               "MOSSWORK_ENTERPRISE_LAN_HOST": "10.0.0.20"}
+        down = self.healthcheck(version, FakeRemote(env, console_http="000"))
+        self.assertEqual((down["console_ready"], down["_ok"]), (False, False))
+        up = self.healthcheck(version, FakeRemote(env))
+        self.assertEqual((up["console_ready"], up["_ok"], up["console_url"]), (True, True, "http://10.0.0.20:8780"))
+
+    def test_healthcheck_probes_the_console_when_settings_are_unreadable(self):
+        fake = FakeRemote(None, console_http="000")
+        result = self.healthcheck(self.lock["mosswork"]["version"], fake)
+        self.assertFalse(result["_ok"], "the pinned release ships the console, so a missing one is a failure")
+        self.assertTrue(any(":8780/health/ready" in x for x in fake.scripts))
 
     def test_guard_knows_the_new_actions(self):
         for action in ("mosswork-adopt", "mosswork-upgrade", "console-configure"):

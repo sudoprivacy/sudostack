@@ -484,6 +484,17 @@ def act_mosswork_upgrade(p, a) -> dict[str, Any]:
     return {"job": "mosswork-upgrade", "state": state, "from": current, "to": mw["version"], "_receipt": False}
 
 
+def console_port_of(found: dict[str, str], info: dict[str, Any]) -> int | None:
+    """The Enterprise console port, or None for releases that ship without the console (v0.0.11 and earlier)."""
+    port = found.get("MOSSWORK_ENTERPRISE_PORT")
+    if (port or "").isdigit():
+        return int(port)
+    mw = hc.load_lock(RUNTIME)["mosswork"]
+    installed = version_tuple(found.get("MOSSWORK_RELEASE_TAG") or info.get("version") or "")
+    # Settings unreadable: the pinned release (and anything newer) ships the console on its default port.
+    return int(mw.get("consolePort", 8780)) if installed and installed >= version_tuple(mw["version"]) else None
+
+
 CONSOLE_HOST = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 
@@ -499,7 +510,10 @@ def act_console_configure(p, a) -> dict[str, Any]:
     target = require_target(p)
     info = mosswork_info(target)
     found = installed_mosswork(p, target, info["installDir"]) or {}
-    console_port = int(found.get("MOSSWORK_ENTERPRISE_PORT") or 8780)
+    console_port = console_port_of(found, info)
+    if console_port is None:
+        out(f"Mosswork {found.get('MOSSWORK_RELEASE_TAG') or info.get('version') or ''} 没有企业控制台，跳过。")
+        return {"changed": False, "console": False}
     if found.get("MOSSWORK_ENTERPRISE_ORIGIN") or found.get("MOSSWORK_COMPANY_URL", "").startswith("https://"):
         out("企业控制台已配置 HTTPS 入口，保持现有设置。")
         return {"changed": False, "origin": found.get("MOSSWORK_ENTERPRISE_ORIGIN") or found.get("MOSSWORK_COMPANY_URL")}
@@ -652,25 +666,32 @@ def act_healthcheck(p, a) -> dict[str, Any]:
         except OSError:
             direct = False
     found = installed_mosswork(p, target, info["installDir"]) or {}
-    console_port = int(found.get("MOSSWORK_ENTERPRISE_PORT") or 8780)
-    probe = remote(p, target, f"curl -s -o /dev/null -m 20 -w '%{{http_code}}' http://127.0.0.1:{console_port}/health/ready",
-                   check=False, timeout=60)
-    console_ready = probe.stdout.strip() == "200"
-    console_host_name = found.get("MOSSWORK_ENTERPRISE_LAN_HOST")
-    console_url = (found.get("MOSSWORK_ENTERPRISE_ORIGIN")
-                   or (f"http://{console_host_name}:{console_port}" if console_host_name else None))
+    installed = found.get("MOSSWORK_RELEASE_TAG") or info.get("version") or ""
+    pinned = hc.load_lock(RUNTIME)["mosswork"]["version"]
+    console_port = console_port_of(found, info)
+    console_ready = console_url = None
+    if console_port is not None:
+        probe = remote(p, target, f"curl -s -o /dev/null -m 20 -w '%{{http_code}}' http://127.0.0.1:{console_port}/health/ready",
+                       check=False, timeout=60)
+        console_ready = probe.stdout.strip() == "200"
+        console_host_name = found.get("MOSSWORK_ENTERPRISE_LAN_HOST")
+        console_url = (found.get("MOSSWORK_ENTERPRISE_ORIGIN")
+                       or (f"http://{console_host_name}:{console_port}" if console_host_name else None))
     out(f"Mosswork 服务：正常（管理员可登录）")
     out(f"模型调用测试（{active.get('provider_name')}/{active.get('model')}）：{'通过' if ok else '失败'}")
     if not ok:
         out("  详情：" + json.dumps(test, ensure_ascii=False)[:400])
     out(f"访问地址：{url}" + ("" if direct in (None, True) else "（本机无法直连该端口，需开放防火墙或使用反向代理）"))
-    out(f"企业控制台：{'正常' if console_ready else '未就绪'}"
-        + (f"，地址 {console_url}（用同一个管理员账号点「企业统一登录」）" if console_url
-           else "；尚未设置访问地址，运行 ops console-configure"))
+    if console_port is None:
+        out(f"企业控制台：Mosswork {installed or '当前版本'} 没有企业控制台（升级到 {pinned} 后提供）")
+    else:
+        out(f"企业控制台：{'正常' if console_ready else '未就绪'}"
+            + (f"，地址 {console_url}（用同一个管理员账号点「企业统一登录」）" if console_url
+               else "；尚未设置访问地址，运行 ops console-configure"))
     out(f"管理员账号：{creds['username']}；密码保存在 {p['secrets'] / 'mosswork-admin.json'}，"
         "请用户自己查看（cat），首次登录后修改密码。")
     return {"url": url, "direct_reachable": direct, "model_test": test, "console_ready": console_ready,
-            "console_url": console_url, "_ok": ok and console_ready}
+            "console_url": console_url, "_ok": ok and console_ready is not False}
 
 
 def act_status(p, a) -> dict[str, Any]:

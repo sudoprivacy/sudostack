@@ -69,8 +69,8 @@ macOS 上可以直接双击 `Start.command`。控制端需要 macOS 或 Linux，
 | `mosswork-upgrade [--backup-dir] [--skip-backup]` | 升级已有安装：停服务，把安装目录和企业控制台工作区卷备份到 `/srv/moss-server-backups`，再用锁定版本的安装脚本加 `--upgrade` 执行（保留端口、监听地址和密钥） |
 | `job-status <任务> --wait 90` | 后台任务的状态和日志尾部 |
 | `mosswork-configure [--model] [--all-models]` | 通过 SSH 隧道调用 Mosswork 管理 API：创建或更新 `sudorouter` 模型服务（`kind=openai`），设置默认模型 |
-| `console-configure [--host]` | 把企业控制台（8780）的访问和登录地址设为用户浏览器使用的主机（`MOSSWORK_ENTERPRISE_LAN_HOST`），重启服务。已配置 HTTPS 入口时不改动 |
-| `healthcheck` | 验证管理员登录，调用 `/api/admin/providers/{id}/test` 做一次真实模型调用，检查企业控制台 `/health/ready`，并给出两个访问地址 |
+| `console-configure [--host]` | 把企业控制台（8780）的访问和登录地址设为用户浏览器使用的主机（`MOSSWORK_ENTERPRISE_LAN_HOST`），重启服务。已配置 HTTPS 入口、或所装版本没有企业控制台（v0.0.11 及更早）时不改动 |
+| `healthcheck` | 验证管理员登录，调用 `/api/admin/providers/{id}/test` 做一次真实模型调用，检查企业控制台 `/health/ready`（所装版本没有控制台时跳过这一项），并给出两个访问地址 |
 | `receipts` | 列出操作回执 |
 
 运行时数据放在 `~/.local/share/sudoprivate/hosted-linux/`（可用 `SUDOPRIVATE_STATE` 覆盖）：
