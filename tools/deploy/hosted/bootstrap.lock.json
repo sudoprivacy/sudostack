@@ -23,12 +23,25 @@
     }
   },
   "mosswork": {
-    "version": "v0.0.11",
-    "installerUrl": "https://github.com/sudoprivacy/mosswork/releases/download/v0.0.11/install-moss-server.sh",
-    "installerSha256": "3e6464d23653f5f1f269656b5f72ab38eca48ac18e6a81b91e0da63535949414",
+    "version": "v0.0.19",
+    "installerUrl": "https://github.com/sudoprivacy/mosswork/releases/download/v0.0.19/install-moss-server.sh",
+    "installerSha256": "9d706008bac47e78caabede22b74b1bb3d97797b7197d1624ca3903b3b267114",
     "installDir": "/opt/moss-server",
     "defaultPort": 8088,
-    "targetArch": ["x86_64", "amd64"]
+    "consolePort": 8780,
+    "targetArch": [
+      "x86_64",
+      "amd64"
+    ],
+    "requirements": {
+      "recommendedMemoryGiB": 8,
+      "minDiskGiB": 20,
+      "recommendedDiskGiB": 40,
+      "downloadGiB": 4
+    },
+    "upgradableFrom": [
+      "v0.0.11"
+    ]
   },
   "docker": {
     "installerUrl": "https://get.docker.com"
