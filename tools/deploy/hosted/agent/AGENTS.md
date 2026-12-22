@@ -21,6 +21,8 @@
 | `actions/ops healthcheck` | 验证 Mosswork 登录、真实模型调用和企业控制台，给出访问地址 | 否 |
 | `actions/ops receipts` | 列出操作回执 | 否 |
 
+动作输出提示「管理员密码已失效」时（通常是用户首次登录后改过密码）：把输出里的 `… mosswork-admin-password` 命令原样交给用户，请用户在**另一个终端**运行，按提示输入当前密码（密码只在那里输入，你不能运行这条命令）。用户回复「已完成」后，重新运行刚才失败的动作。不要让用户在对话中发送密码，也不要反复重试登录：多次失败会锁定管理员账号。
+
 开始前先运行一次 `actions/ops status`。如果上次已经完成部分步骤，从未完成的步骤继续，不要重复已成功的修改动作。
 
 如果工作区里有 `answers.json`，先用 read_file 读取。里面已填的项（目标、端口、模型等）不用再问，直接使用，并在步骤 3 的部署方案中一并列出供用户确认。`answers.json` 中 `target.port` 是 SSH 端口，`mosswork.port` 是 Mosswork 端口，不要混用。
@@ -96,4 +98,4 @@
    - 升级期间员工无法使用 Mosswork，预计 15 到 40 分钟
    - 数据库迁移不能回退：出问题时只能用备份在隔离主机上恢复
 3. 用户确认后运行 `mosswork-upgrade`，然后在同一轮内反复运行 `job-status mosswork-upgrade --wait 90`，直到任务结束。用户明确要求不备份时才加 `--skip-backup`。
-4. 成功后依次运行 `mosswork-configure`、`console-configure`、`healthcheck`，按步骤 7 交付，并说明备份文件的位置。
+4. 成功后依次运行 `mosswork-configure`、`console-configure`、`healthcheck`，按步骤 7 交付，并说明备份文件的位置。已有站点的管理员通常改过初始密码：提示管理员密码已失效时，按「可用动作」下面的说明处理。

@@ -72,6 +72,7 @@ macOS 上可以直接双击 `Start.command`。控制端需要 macOS 或 Linux，
 | `console-configure [--host]` | 把企业控制台（8780）的访问和登录地址设为用户浏览器使用的主机（`MOSSWORK_ENTERPRISE_LAN_HOST`），重启服务。已配置 HTTPS 入口、或所装版本没有企业控制台（v0.0.11 及更早）时不改动 |
 | `healthcheck` | 验证管理员登录，调用 `/api/admin/providers/{id}/test` 做一次真实模型调用，检查企业控制台 `/health/ready`（所装版本没有控制台时跳过这一项），并给出两个访问地址 |
 | `receipts` | 列出操作回执 |
+| `mosswork-admin-password` | **只能由用户在自己的终端运行**（不在 guard 白名单里，助手不能调用）：隐藏输入当前管理员密码，经登录验证后保存。保存的密码被 Mosswork 拒绝（401）时会标记为失效，之后的动作不再用它重试登录（避免锁定账号），并提示用户运行这条命令 |
 
 运行时数据放在 `~/.local/share/sudoprivate/hosted-linux/`（可用 `SUDOPRIVATE_STATE` 覆盖）：
 

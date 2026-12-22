@@ -9,6 +9,7 @@ printed, so they never enter the model conversation.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import re
 import shlex
@@ -585,26 +586,79 @@ def mosswork_info(target) -> dict[str, Any]:
     return info
 
 
+ADMIN_SECRET = "mosswork-admin.json"
+
+
+def admin_password_hint(p) -> str:
+    """How the user replaces a saved admin password that no longer works (never through the chat)."""
+    command = f"{shlex.quote(str(p['workspace'] / 'actions' / 'ops'))} mosswork-admin-password"
+    return ("这通常是因为首次登录后改过密码。请用户另开一个终端运行下面这条命令，"
+            "按提示输入当前的管理员账号和密码（输入不显示）：\n"
+            f"  {command}\n"
+            "不要在对话中发送密码。用户回复「已完成」后，再重新运行刚才失败的动作。")
+
+
 def admin_credentials(p, target, info) -> dict[str, str]:
-    cached = hc.read_json(p["secrets"] / "mosswork-admin.json")
+    cached = hc.read_json(p["secrets"] / ADMIN_SECRET)
+    if cached and cached.get("stale"):
+        # Retrying a rejected password would lock the admin account.
+        raise OpsError("保存的 Mosswork 管理员密码已失效。" + admin_password_hint(p))
     if cached and cached.get("username") and cached.get("password"):
         return cached
     path = shlex.quote(info["installDir"] + "/initial-admin.json")
     proc = remote(p, target, f"{hc.sudo_prefix(target)}cat {path}", timeout=30)
     creds = json.loads(proc.stdout)
-    hc.write_private_json(p["secrets"] / "mosswork-admin.json", {
+    hc.write_private_json(p["secrets"] / ADMIN_SECRET, {
         "username": creds["username"], "password": creds["password"], "source": "initial-admin.json"})
     return creds
 
 
-def mosswork_login(base: str, creds) -> str:
+def mosswork_login(p, base: str, creds) -> str:
     try:
         resp = hc.http_json("POST", f"{base}/api/auth/login",
                             {"username": creds["username"], "password": creds["password"]})
     except hc.HttpError as err:
-        raise OpsError(f"Mosswork 管理员登录失败（HTTP {err.status}）：{hc.error_message(err.body)}。"
-                       "如果已修改过初始密码，请用户在 Web 界面手动配置模型。") from None
+        if err.status == 401:
+            hc.write_private_json(p["secrets"] / ADMIN_SECRET, {
+                "username": creds["username"], "password": creds["password"],
+                "source": creds.get("source", "initial-admin.json"), "stale": True})
+            raise OpsError(f"Mosswork 管理员 {creds['username']} 登录失败：保存的密码不对。"
+                           + admin_password_hint(p)) from None
+        if err.status == 429:
+            raise OpsError(f"Mosswork 管理员账号暂时被锁定（登录失败次数过多）：{hc.error_message(err.body)}。"
+                           "请等锁定解除后再重试，不要反复尝试。") from None
+        raise OpsError(f"Mosswork 管理员登录失败（HTTP {err.status}）：{hc.error_message(err.body)}。") from None
     return resp["access_token"]
+
+
+def act_mosswork_admin_password(p, a) -> dict[str, Any]:
+    """Run by the user in their own terminal (the agent cannot): check and save the current admin password."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise OpsError("这条命令需要用户本人在终端里运行（会提示输入密码）。")
+    target = require_target(p)
+    info = mosswork_info(target)
+    cached = hc.read_json(p["secrets"] / ADMIN_SECRET) or {}
+    default_user = cached.get("username") or "admin"
+    try:
+        username = input(f"Mosswork 管理员账号 [{default_user}]: ").strip() or default_user
+        password = getpass.getpass("当前密码（输入不显示）: ")
+    except (EOFError, KeyboardInterrupt):
+        raise OpsError("已取消，保存的密码未修改。") from None
+    if not password:
+        raise OpsError("没有输入密码，保存的密码未修改。")
+    with Tunnel(p, target, info["port"]) as tunnel:
+        try:
+            hc.http_json("POST", f"{tunnel.base}/api/auth/login", {"username": username, "password": password})
+        except hc.HttpError as err:
+            if err.status == 401:
+                raise OpsError("账号或密码不对，保存的密码未修改。确认后再运行一次（多次输错会锁定账号）。") from None
+            if err.status == 429:
+                raise OpsError(f"账号暂时被锁定：{hc.error_message(err.body)}。请等锁定解除后再运行。") from None
+            raise OpsError(f"登录检查失败（HTTP {err.status}）：{hc.error_message(err.body)}。保存的密码未修改。") from None
+    hc.write_private_json(p["secrets"] / ADMIN_SECRET, {"username": username, "password": password, "source": "user"})
+    out(f"已验证并保存 {username} 的密码（{p['secrets'] / ADMIN_SECRET}，仅当前用户可读）。")
+    out("回到部署助手的对话，回复「已完成」。")
+    return {"username": username, "verified": True}
 
 
 def act_mosswork_configure(p, a) -> dict[str, Any]:
@@ -627,7 +681,7 @@ def act_mosswork_configure(p, a) -> dict[str, Any]:
     }
     creds = admin_credentials(p, target, info)
     with Tunnel(p, target, info["port"]) as tunnel:
-        token = mosswork_login(tunnel.base, creds)
+        token = mosswork_login(p, tunnel.base, creds)
         providers = hc.http_json("GET", f"{tunnel.base}/api/admin/providers", token=token) or []
         existing = next((x for x in providers if x.get("name") == a.provider_name), None)
         if existing:
@@ -647,7 +701,7 @@ def act_healthcheck(p, a) -> dict[str, Any]:
     info = mosswork_info(target)
     creds = admin_credentials(p, target, info)
     with Tunnel(p, target, info["port"]) as tunnel:
-        token = mosswork_login(tunnel.base, creds)
+        token = mosswork_login(p, tunnel.base, creds)
         active = hc.http_json("GET", f"{tunnel.base}/api/providers/active-model", token=token) or {}
         providers = hc.http_json("GET", f"{tunnel.base}/api/admin/providers", token=token) or []
         row = next((x for x in providers if x.get("name") == active.get("provider_name")), None)
@@ -688,8 +742,8 @@ def act_healthcheck(p, a) -> dict[str, Any]:
         out(f"企业控制台：{'正常' if console_ready else '未就绪'}"
             + (f"，地址 {console_url}（用同一个管理员账号点「企业统一登录」）" if console_url
                else "；尚未设置访问地址，运行 ops console-configure"))
-    out(f"管理员账号：{creds['username']}；密码保存在 {p['secrets'] / 'mosswork-admin.json'}，"
-        "请用户自己查看（cat），首次登录后修改密码。")
+    out(f"管理员账号：{creds['username']}；密码保存在 {p['secrets'] / ADMIN_SECRET}，"
+        "请用户自己查看（cat），首次登录后修改密码。改过密码后，以后运维时助手会提示在终端更新保存的密码。")
     return {"url": url, "direct_reachable": direct, "model_test": test, "console_ready": console_ready,
             "console_url": console_url, "_ok": ok and console_ready is not False}
 
@@ -757,6 +811,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--all-models", action="store_true")
     s.add_argument("--provider-name", default="sudorouter")
     sub.add_parser("healthcheck")
+    sub.add_parser("mosswork-admin-password")  # user-run only: not in hc.ACTIONS, so the guard refuses it
     s = sub.add_parser("receipts")
     s.add_argument("--last", default="10")
     return parser
@@ -774,6 +829,7 @@ HANDLERS: dict[str, Callable[[Any, Any], dict[str, Any]]] = {
     "job-status": act_job_status,
     "mosswork-configure": act_mosswork_configure,
     "healthcheck": act_healthcheck,
+    "mosswork-admin-password": act_mosswork_admin_password,
     "receipts": act_receipts,
 }
 

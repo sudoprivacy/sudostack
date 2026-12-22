@@ -1,5 +1,6 @@
 """Existing installs, upgrades and the Enterprise console address (no target host needed)."""
 from __future__ import annotations
+import io
 import json
 import os
 import sys
@@ -61,7 +62,7 @@ class LifecycleTest(unittest.TestCase):
         self.patched: list[tuple[str, object]] = []
 
     def tearDown(self):
-        for name, value in self.patched:
+        for name, value in reversed(self.patched):  # a name patched twice must end at its original
             setattr(ops, name, value)
         if self.saved is None:
             os.environ.pop("SUDOPRIVATE_STATE", None)
@@ -84,7 +85,7 @@ class LifecycleTest(unittest.TestCase):
         self.addCleanup(setattr, hc, "http_json", http_json)
         self.patch("remote", fake)
         self.patch("Tunnel", FakeTunnel)
-        self.patch("mosswork_login", lambda base, creds: "token")
+        self.patch("mosswork_login", lambda p, base, creds: "token")
         self.patch("admin_credentials", lambda p, target, info: {"username": "admin"})
         return ops.act_healthcheck(self.p, SimpleNamespace())
 
@@ -214,6 +215,90 @@ class LifecycleTest(unittest.TestCase):
         result = self.healthcheck(self.lock["mosswork"]["version"], fake)
         self.assertFalse(result["_ok"], "the pinned release ships the console, so a missing one is a failure")
         self.assertTrue(any(":8780/health/ready" in x for x in fake.scripts))
+
+    def site(self):
+        self.target(mosswork={"version": "v0.0.19", "port": 8088, "bind": "0.0.0.0", "installDir": "/opt/moss-server"})
+        hc.write_private_json(self.p["secrets"] / ops.ADMIN_SECRET,
+                              {"username": "admin", "password": "initial-pw", "source": "initial-admin.json"})
+
+    def login_server(self, accepted: str, calls: list):
+        """Mosswork's /api/auth/login: 401 unless the password is `accepted`."""
+        def http_json(method, url, body=None, **kw):
+            calls.append(body)
+            if body["password"] != accepted:
+                raise hc.HttpError(401, {"code": "AUTH_FAILED", "message": "invalid credentials"}, url)
+            return {"access_token": "t"}
+        original = hc.http_json
+        hc.http_json = http_json
+        self.addCleanup(setattr, hc, "http_json", original)
+
+    def saved_admin(self) -> dict:
+        return json.loads((self.p["secrets"] / ops.ADMIN_SECRET).read_text())
+
+    def test_rejected_password_is_never_retried(self):
+        self.site()
+        calls: list = []
+        self.login_server("changed-pw", calls)
+        with self.assertRaises(ops.OpsError) as first:
+            ops.mosswork_login(self.p, "http://127.0.0.1:1", ops.admin_credentials(self.p, {}, {}))
+        message = str(first.exception)
+        self.assertIn(f"{self.p['workspace'] / 'actions' / 'ops'} mosswork-admin-password", message)
+        self.assertIn("不要在对话中发送密码", message)
+        self.assertNotIn("initial-pw", message)
+        self.assertTrue(self.saved_admin()["stale"])
+        with self.assertRaises(ops.OpsError) as second:
+            ops.admin_credentials(self.p, {}, {})
+        self.assertIn("mosswork-admin-password", str(second.exception))
+        self.assertEqual(len(calls), 1, "a stale password must not reach Mosswork again (lockout)")
+
+    def answer_prompts(self, username: str, password: str, tty: bool = True):
+        stdin = io.StringIO(username + "\n")
+        stdin.isatty = lambda: tty
+        stdout = io.StringIO()
+        stdout.isatty = lambda: tty
+        for name, value in (("stdin", stdin), ("stdout", stdout)):
+            self.addCleanup(setattr, sys, name, getattr(sys, name))
+            setattr(sys, name, value)
+        original = ops.getpass.getpass
+        ops.getpass.getpass = lambda prompt="": password
+        self.addCleanup(setattr, ops.getpass, "getpass", original)
+        self.patch("Tunnel", FakeTunnel)
+        return stdout
+
+    def test_user_saves_the_current_password_after_it_is_checked(self):
+        self.site()
+        hc.write_private_json(self.p["secrets"] / ops.ADMIN_SECRET,
+                              {"username": "admin", "password": "initial-pw", "stale": True})
+        calls: list = []
+        self.login_server("changed-pw", calls)
+        stdout = self.answer_prompts("", "changed-pw")
+        result = ops.act_mosswork_admin_password(self.p, SimpleNamespace())
+        self.assertEqual(self.saved_admin(), {"username": "admin", "password": "changed-pw", "source": "user"})
+        self.assertEqual(oct((self.p["secrets"] / ops.ADMIN_SECRET).stat().st_mode & 0o777), "0o600")
+        self.assertNotIn("changed-pw", json.dumps(result) + stdout.getvalue(), "the password is never echoed")
+        self.assertEqual(ops.admin_credentials(self.p, {}, {})["password"], "changed-pw")
+
+    def test_wrong_password_from_the_user_changes_nothing(self):
+        self.site()
+        before = self.saved_admin()
+        self.login_server("changed-pw", [])
+        self.answer_prompts("admin", "typo")
+        with self.assertRaises(ops.OpsError):
+            ops.act_mosswork_admin_password(self.p, SimpleNamespace())
+        self.assertEqual(self.saved_admin(), before)
+
+    def test_password_command_needs_the_users_terminal(self):
+        self.site()
+        calls: list = []
+        self.login_server("x", calls)
+        self.answer_prompts("admin", "x", tty=False)
+        with self.assertRaises(ops.OpsError):
+            ops.act_mosswork_admin_password(self.p, SimpleNamespace())
+        self.assertEqual(calls, [])
+
+    def test_password_command_is_user_only(self):
+        self.assertNotIn("mosswork-admin-password", hc.ACTIONS, "the guard must refuse it to the agent")
+        self.assertIn("mosswork-admin-password", ops.HANDLERS)
 
     def test_guard_knows_the_new_actions(self):
         for action in ("mosswork-adopt", "mosswork-upgrade", "console-configure"):
