@@ -8,6 +8,12 @@ on:
     tags: ['resource-files-v*']
     paths: ['packages/resource-files/**', '.github/workflows/resource-files.yml']
 
+# Tag pushes publish releases and must never cancel; PR runs cancel when
+# superseded by a newer sync.
+concurrency:
+  group: resource-files-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   package-checks:
     strategy:
@@ -37,6 +43,7 @@ jobs:
           path: |
             packages/resource-files/sudo-resource-files-*.tgz
             packages/resource-files/SHA256SUMS.txt
+          retention-days: 5
 
   publish:
     if: startsWith(github.ref, 'refs/tags/resource-files-v')

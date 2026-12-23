@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# Each commit rebuilds the device bundle; a newer push/PR sync supersedes the
+# older packaging run.
+concurrency:
+  group: host-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   process-placement:
     name: process-placement (${{ matrix.os }})
@@ -46,4 +52,4 @@ jobs:
           name: device-actions-${{ matrix.architecture }}-${{ github.sha }}
           path: ${{ runner.temp }}/device-actions
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7

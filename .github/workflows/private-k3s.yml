@@ -3,6 +3,12 @@ on:
   pull_request:
     paths: ['charts/**', 'tools/deploy/**', 'manifests/deployment/**', '.github/workflows/*release*.yml', '.github/workflows/private-k3s.yml']
   workflow_dispatch:
+
+# A newer PR sync supersedes the older validation run.
+concurrency:
+  group: private-k3s-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   image-retention:
     name: Real K3s image identity and GC recovery
@@ -21,6 +27,7 @@ jobs:
           name: image-retention
           path: ${{ runner.temp }}/image-retention/receipt.json
           if-no-files-found: error
+          retention-days: 5
   validate:
     runs-on: ubuntu-latest
     steps:
