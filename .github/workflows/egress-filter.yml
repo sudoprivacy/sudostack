@@ -1,0 +1,52 @@
+name: Standalone egress filter
+on:
+  pull_request:
+    paths: ['crates/egress-filter/**', '.github/workflows/egress-filter.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sudostack
+          persist-credentials: false
+      - id: core
+        run: |
+          rev=$(tr -d '\r\n' < sudostack/crates/egress-filter/nexus-revision)
+          [[ $rev =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: nexi-lab/nexus-vfs
+          ref: ${{ steps.core.outputs.revision }}
+          path: nexus-vfs
+          persist-credentials: false
+      - name: Verify pinned source and build local filter
+        working-directory: sudostack/crates/egress-filter
+        run: |
+          test "$(git -C ../../../nexus-vfs rev-parse HEAD)" = "${{ steps.core.outputs.revision }}"
+          cargo fmt --check
+          cargo test --locked
+          cargo build --release --locked
+          cd target/release
+          file=sudo-egress-filter
+          if [[ "$RUNNER_OS" == Windows ]]; then file="$file.exe"; fi
+          mkdir out
+          cp "$file" out/
+          cd out
+          if [[ "$RUNNER_OS" == macOS ]]; then shasum -a 256 "$file" > SHA256SUMS; else sha256sum "$file" > SHA256SUMS; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sudo-egress-filter-${{ runner.os }}-${{ runner.arch }}
+          path: sudostack/crates/egress-filter/target/release/out/
+          if-no-files-found: error
