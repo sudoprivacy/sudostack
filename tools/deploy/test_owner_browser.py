@@ -48,7 +48,7 @@ class OwnerBrowserTest(unittest.TestCase):
                 args = argparse.Namespace(site=root / "site", output=root / target, enterprise=root,
                                           revision="b" * 40, image=None, crl_config_map=None, storage=None,
                                           runtime=None, target=target, root="/opt/owner-browser",
-                                          account="browser", port=None)
+                                          account="browser", port=None, controller_ip=None)
                 with patch("subprocess.check_output", side_effect=pinned):
                     browser.stage(args)
                 files = json.loads((args.output / "release.json").read_bytes())["sha256"]
@@ -76,6 +76,21 @@ class OwnerBrowserTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 browser.native_service("linux", path, user, 8098)
 
+    def test_controller_requires_a_separate_private_address(self):
+        for target in ("linux", "macos"):
+            def service(ip=None, port=8098):
+                return browser.native_service(target, "/opt/adb", "browser", port, controller_ip=ip)[1]
+
+            self.assertNotIn(b"--controller", service())
+            result = service("100.65.21.1")
+            for expected in (b"--controller-ip", b"100.65.21.1", b"/opt/adb/controller-tls", b"127.0.0.1"):
+                self.assertIn(expected, result)
+            for invalid in ("0.0.0.0", "::", "8.8.8.8", "name", "127.0.0.1", "fc00::1%bad"):
+                with self.assertRaises(ValueError):
+                    service(invalid)
+            with self.assertRaises(ValueError):
+                service("10.0.0.1", port=8099)
+
     def test_stages_a_single_site_from_an_immutable_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -84,7 +99,7 @@ class OwnerBrowserTest(unittest.TestCase):
             (root / "runtime").write_text(json.dumps(self.runtime))
             args = argparse.Namespace(site=root / "site", output=root / "candidate", enterprise=root, revision="b" * 40,
                                       image=self.image, crl_config_map="issuer", storage=root / "storage",
-                                      runtime=root / "runtime", target="macos", root=None, account=None, port=None)
+                                      runtime=root / "runtime", target="macos", root=None, account=None, port=None, controller_ip=None)
             with self.assertRaisesRegex(ValueError, "not enabled"):
                 browser.stage(args)
             args.target = "kubernetes"

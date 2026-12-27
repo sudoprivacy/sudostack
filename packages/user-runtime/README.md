@@ -186,6 +186,14 @@ credentials/ai-token separately with owner-only permissions. Keep the
 adapter and venv read-only to that account. The release manifest contains
 file digests and no secrets. Staging never activates a service.
 
+Native staging defaults to loopback. To qualify remote control on an
+approved private network, pass `--controller-ip` with the literal private
+address of this host and provision `controller-tls/` under the install
+root following the Enterprise worker contract. Restrict TCP 8099 to the
+registered controller. Staging neither opens the network nor issues a
+certificate. Keep the MCP listener on loopback. The Kubernetes manifest
+retains its local-only policy and does not publish a management endpoint.
+
 Enterprise owns Agent and Session selection, authorization and the viewer.
 The execution environment hosts the browser and enforces control. During
 takeover, all Agent operations including tabs and files must stop. A fresh

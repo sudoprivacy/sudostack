@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import ipaddress
 import json
 from pathlib import Path
 import plistlib
@@ -34,7 +35,7 @@ def placement(runtime, storage, image, revocation):
     }
 
 
-def native_service(target, root, account, port):
+def native_service(target, root, account, port, *, controller_ip=None):
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", account) or account == "root":
         raise ValueError("Use the non-root browser identity")
     if (len(Path(root).parts) < 3 or not re.fullmatch(r"/[a-zA-Z0-9_./-]+", root) or ".." in Path(root).parts
@@ -46,6 +47,13 @@ def native_service(target, root, account, port):
     command = [root + "/venv/bin/python3", "-E", "-s", root + "/adapter/container_serve.py",
                "--host", "127.0.0.1", "--port", str(port),
                "--managed-profiles", root + "/profiles"]
+    if controller_ip is not None:
+        address = ipaddress.ip_address(controller_ip)
+        private = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+        if ("%" in controller_ip or not any(address in ipaddress.ip_network(net) for net in private)
+                or port == 8099):
+            raise ValueError("Use a private management address and separate controller port")
+        command += ["--controller-ip", str(address), "--controller-tls-directory", root + "/controller-tls"]
     if target == "macos":
         command += ["--display", "native", "--credential-directory", root + "/credentials",
                     "--profile-root", root + "/run", "--temporary-sessions"]
@@ -102,7 +110,8 @@ def stage(args):
 
     files = {}
     if args.target == "kubernetes":
-        if not all([args.runtime, args.storage, args.image, args.crl_config_map]) or args.root or args.account or args.port:
+        if (not all([args.runtime, args.storage, args.image, args.crl_config_map]) or args.root or args.account
+                or args.port or args.controller_ip is not None):
             raise ValueError("Provide only runtime, storage, image and issuer ConfigMap for Kubernetes")
         fragment = placement(json.loads(args.runtime.read_text()), json.loads(args.storage.read_text()),
                              args.image, args.crl_config_map)
@@ -113,12 +122,15 @@ def stage(args):
     else:
         if not args.root or not args.account or any([args.runtime, args.storage, args.image, args.crl_config_map]):
             raise ValueError("Provide only root, account and optional local port for native placement")
-        name, content = native_service(args.target, args.root, args.account, 8098 if args.port is None else args.port)
+        name, content = native_service(args.target, args.root, args.account, 8098 if args.port is None else args.port,
+                                       controller_ip=args.controller_ip)
         files[name] = content
         for script in ("container_serve.py", "hosted_worker.py", "multi_session.py", "engine_browser.py"):
             files["adapter/" + script] = source(script)
         if b"--credential-directory" not in files["adapter/container_serve.py"]:
             raise ValueError("Enterprise version lacks native credential delivery")
+        if args.controller_ip is not None and b"--controller-tls-directory" not in files["adapter/container_serve.py"]:
+            raise ValueError("Enterprise version lacks private controller TLS")
         link = subprocess.check_output(["git", "-C", str(args.enterprise), "ls-tree",
                                         args.revision, "ai-dev-browser"], text=True)
         if not re.fullmatch(r"160000 commit [0-9a-f]{40}\tai-dev-browser\n?", link):
@@ -149,6 +161,7 @@ def main():
     parser.add_argument("--account")
     parser.add_argument("--root")
     parser.add_argument("--port", type=int)
+    parser.add_argument("--controller-ip", help="Native only. Opt into a private management listener on TCP 8099")
     stage(parser.parse_args())
 
 
