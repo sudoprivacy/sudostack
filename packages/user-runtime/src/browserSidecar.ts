@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+import { controllerMount, controllerVolume, podAddress } from './browserController.js'
 import { z } from 'zod'
 import type { K8sResource } from './k8sResources.js'
 
@@ -13,6 +15,7 @@ const privateMounts = new Map([
 /** Placement is selected by the operator. The owner, paths and identity never come from a prompt. */
 export const BrowserSidecarSchema = z.object({
   image: z.string().regex(/^[a-z0-9][a-z0-9.-]*(?::[0-9]+)?(?:\/[a-z0-9][a-z0-9._-]*)*\/ai-dev-browser-worker@sha256:[0-9a-f]{64}$/),
+  controller: z.boolean().optional(),
   proxy: z.string().refine(value => {
     try {
       const url = new URL(value)
@@ -44,17 +47,20 @@ export function browserSidecar(name: string, options: BrowserSidecar, imagePullP
         { name: 'AI_DEV_BROWSER_WORKER_HOST_TOKEN', valueFrom: secret('host-token') },
         { name: 'AI_DEV_BROWSER_WORKER_AI_TOKEN', valueFrom: secret('ai-token') },
         { name: 'AI_DEV_BROWSER_CHROME', value: '/usr/local/bin/browser-chrome' },
-        { name: 'AI_DEV_BROWSER_LOCAL_ONLY', value: '1' },
+        options.controller ? { name: podAddress, valueFrom: { fieldRef: { fieldPath: 'status.podIP' } } }
+          : { name: 'AI_DEV_BROWSER_LOCAL_ONLY', value: '1' },
         { name: 'AI_DEV_BROWSER_MAX_CONCURRENT_SESSIONS', value: '4' },
         { name: 'AI_DEV_BROWSER_MAX_SESSIONS_PER_USER', value: '4' },
         ...(options.proxy ? [{ name: 'AI_DEV_BROWSER_PROXY_SERVER', value: options.proxy }] : []),
       ],
       resources: { requests: { cpu: '25m', memory: '128Mi' }, limits: { cpu: '2', memory: '4Gi' } },
-      volumeMounts: Array.from(privateMounts, ([name, mountPath]) => ({ name, mountPath })),
+      volumeMounts: [...Array.from(privateMounts, ([name, mountPath]) => ({ name, mountPath })),
+        ...(options.controller ? [controllerMount] : [])],
       startupProbe: { ...check, periodSeconds: 2, failureThreshold: 20 },
       livenessProbe: check,
     },
     volumes: [
+      ...(options.controller ? [controllerVolume(resource)] : []),
       { name: profiles, persistentVolumeClaim: { claimName: resource } },
       { name: 'browser-home', emptyDir: {} },
       { name: 'browser-tmp', emptyDir: {} },
@@ -66,16 +72,23 @@ export function browserSidecar(name: string, options: BrowserSidecar, imagePullP
 const attachments = z.array(z.object({
   name: z.string(),
   emptyDir: z.object({}).optional(),
+  secret: z.object({ secretName: z.string() }).passthrough().optional(),
+  projected: z.object({ sources: z.array(z.object({ secret: z.object({ name: z.string() }).optional() })) }).optional(),
   persistentVolumeClaim: z.object({ claimName: z.string(), readOnly: z.boolean().optional() }).optional(),
 }))
 const containers = z.array(z.object({
   name: z.string(), targetContainerName: z.string().optional(),
+  env: z.array(z.object({ name: z.string(), value: z.string().optional(), valueFrom: z.object({
+    secretKeyRef: z.object({ name: z.string(), key: z.string() }).optional(),
+    fieldRef: z.object({ fieldPath: z.string() }).optional(),
+  }).optional() })).optional(),
+  envFrom: z.array(z.object({ secretRef: z.object({ name: z.string() }).optional() })).optional(),
   volumeMounts: z.array(z.object({ name: z.string(), mountPath: z.string(), readOnly: z.boolean().optional(),
     subPath: z.string().optional(), subPathExpr: z.string().optional() })).optional(),
 }))
 
 /** Discovery and rollback also see previous releases. Validate observed mounts, independently of desired options. */
-export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spec']>): boolean {
+export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spec']>): false | 'local' | 'controller' {
   const volumes = attachments.parse(spec.volumes)
   const claims = volumes.filter(v => v.persistentVolumeClaim)
   const data = claims.find(v => v.name === 'data')?.persistentVolumeClaim
@@ -86,8 +99,16 @@ export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spe
   const regular = containers.parse(spec.containers ?? [])
   const all = [...regular, ...containers.parse(spec.initContainers ?? []), ...containers.parse(spec.ephemeralContainers ?? [])]
   const sidecar = regular.find(c => c.name === worker)
+  const resource = browserResourceName(name)
+  const tls = volumes.filter(v => v.name === controllerMount.name)
+  const secretShared = volumes.some(v => (v.name !== controllerMount.name && v.secret?.secretName === resource) ||
+      v.projected?.sources.some(s => s.secret?.name === resource)) ||
+    all.some(c => c.envFrom?.some(src => src.secretRef?.name === resource) ||
+      c.env?.some(e => e.valueFrom?.secretKeyRef?.name === resource &&
+          (c !== sidecar || !['ai-token', 'host-token'].includes(e.valueFrom.secretKeyRef.key))))
+  if (secretShared) throw new Error('Unexpected browser credential sharing')
   if (!browser) {
-    if (all.some(c => c.name === worker || c.volumeMounts?.some(m => m.name === profiles))) throw new Error('Missing browser profile claim')
+    if (tls.length || all.some(c => c.name === worker || c.volumeMounts?.some(m => m.name === profiles))) throw new Error('Missing browser profile claim')
     return false
   }
   if (browser.claimName !== browserResourceName(name) || browser.readOnly) {
@@ -96,14 +117,25 @@ export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spe
   // Chrome uses inherited pipes and Xvfb a filesystem socket. A second
   // mount or a shared process namespace defeats that isolation even when
   // the profile claim itself belongs to the right Agent environment.
-  const mounts = sidecar?.volumeMounts ?? []
+  const env = sidecar?.env ?? []
+  const ips = env.filter(e => e.name === podAddress)
+  const loopback = env.filter(e => e.name === 'AI_DEV_BROWSER_LOCAL_ONLY')
+  const controller = ips.length > 0
+  const tlsMounts = sidecar?.volumeMounts?.filter(m => m.name === controllerMount.name) ?? []
+  if (controller ? (ips.length !== 1 || ips[0]?.value || ips[0]?.valueFrom?.fieldRef?.fieldPath !== 'status.podIP' ||
+      loopback.length || !isDeepStrictEqual(tlsMounts, [controllerMount]) ||
+      !isDeepStrictEqual(tls, [controllerVolume(resource)]))
+    : (tls.length || tlsMounts.length || loopback.length !== 1 || loopback[0]?.value !== '1')) {
+    throw new Error('Unexpected browser controller configuration')
+  }
+  const mounts = sidecar?.volumeMounts?.filter(m => m.name !== controllerMount.name) ?? []
   const shared = all.some(c => c.targetContainerName === worker ||
-    (c !== sidecar && c.volumeMounts?.some(m => privateMounts.has(m.name))))
-  if (shared || spec.hostPID || spec.hostIPC || spec.shareProcessNamespace ||
+    (c !== sidecar && c.volumeMounts?.some(m => privateMounts.has(m.name) || m.name === controllerMount.name)))
+  if (shared || spec.hostNetwork || spec.hostPID || spec.hostIPC || spec.shareProcessNamespace ||
       mounts.length !== privateMounts.size || new Set(mounts.map(m => m.name)).size !== privateMounts.size ||
       mounts.some(m => privateMounts.get(m.name) !== m.mountPath || m.readOnly || m.subPath || m.subPathExpr ||
         (m.name !== profiles && !volumes.some(v => v.name === m.name && v.emptyDir)))) {
     throw new Error('Unexpected browser storage or namespace sharing')
   }
-  return true
+  return controller ? 'controller' : 'local'
 }

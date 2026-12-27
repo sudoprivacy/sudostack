@@ -31,7 +31,7 @@ def placement(runtime, storage, image, revocation):
         "runtimeClassName": checked_name(runtime["metadata"]["name"]),
         "storageClass": checked_name(storage["metadata"]["name"]),
         "revocationConfigMap": checked_name(revocation),
-        "browser": {"image": image},
+        "browser": {"image": image, "controller": True},
     }
 
 
@@ -113,6 +113,8 @@ def stage(args):
         if (not all([args.runtime, args.storage, args.image, args.crl_config_map]) or args.root or args.account
                 or args.port or args.controller_ip is not None):
             raise ValueError("Provide only runtime, storage, image and issuer ConfigMap for Kubernetes")
+        if b"AI_DEV_BROWSER_CONTROLLER_POD_IP" not in source("container_serve.py"):
+            raise ValueError("Enterprise worker lacks the private Pod controller listener")
         fragment = placement(json.loads(args.runtime.read_text()), json.loads(args.storage.read_text()),
                              args.image, args.crl_config_map)
         files["user-runtime.json"] = encoded(fragment)

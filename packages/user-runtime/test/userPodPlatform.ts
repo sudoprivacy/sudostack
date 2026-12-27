@@ -16,13 +16,14 @@ export function userPodPlatform(isScopedByName = false) {
       writes.push({ kind, manifest })
       const metadata = manifest.metadata as K8sResource['metadata']
       const previousData = manifest.data as Record<string, string> | undefined
-      if (kind === 'service' && !ports.has(metadata.name)) ports.set(metadata.name, 31443 + ports.size)
+      const nodePort = kind === 'service' && (manifest.spec as { type: string }).type === 'NodePort'
+      if (nodePort && !ports.has(metadata.name)) ports.set(metadata.name, 31443 + ports.size)
       objects.set(key(kind, metadata.name),
         { metadata: { ...metadata, uid: metadata.uid ?? randomUUID(), resourceVersion: String(Number(metadata.resourceVersion ?? 0) + 1) },
         ...(manifest.spec ? { spec: manifest.spec as Record<string, unknown> } : {}),
         ...(kind === 'secret' ? { data: { ...previousData, ...Object.fromEntries(Object.entries((manifest.stringData ?? {}) as Record<string, string>)
           .map(([key, value]) => [key, Buffer.from(value).toString('base64')])) } } : {}),
-        ...(kind === 'service' ? { spec: { ...manifest.spec as object,
+        ...(nodePort ? { spec: { ...manifest.spec as object,
           ports: [{ name: 'nexus', port: 8443, targetPort: 8443, nodePort: isScopedByName ? ports.get(metadata.name)! : 31443 }] } } : {}),
         ...(kind === 'pod' ? { status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } } : {}) })
     },

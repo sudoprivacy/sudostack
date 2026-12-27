@@ -19,7 +19,7 @@ class OwnerBrowserTest(unittest.TestCase):
 
     def test_runtime_storage_image_and_issuer_are_explicit(self):
         expected = {"runtimeClassName": "gvisor-installed", "storageClass": "retained-local",
-                    "revocationConfigMap": "test-crl", "browser": {"image": self.image}}
+                    "revocationConfigMap": "test-crl", "browser": {"image": self.image, "controller": True}}
         self.assertEqual(browser.placement(self.runtime, self.storage, self.image, "test-crl"), expected)
         for runtime, storage, image, issuer in [
             (dict(self.runtime, handler="runc"), self.storage, self.image, "issuer"),
@@ -103,8 +103,19 @@ class OwnerBrowserTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not enabled"):
                 browser.stage(args)
             args.target = "kubernetes"
-            with patch("subprocess.check_output", return_value=b'{"defaultAction":"SCMP_ACT_ERRNO"}') as run:
+            with patch("subprocess.check_output", return_value=b"old worker"):
+                with self.assertRaisesRegex(ValueError, "private Pod controller"):
+                    browser.stage(args)
+                self.assertFalse(args.output.exists())
+
+            def source(command):
+                if command[-1].endswith("/container_serve.py"):
+                    return b"AI_DEV_BROWSER_CONTROLLER_POD_IP"
+                return b'{"defaultAction":"SCMP_ACT_ERRNO"}'
+
+            with patch("subprocess.check_output", side_effect=source) as run:
                 browser.stage(args)
+                self.assertTrue(json.loads((args.output / "user-runtime.json").read_text())["browser"]["controller"])
                 self.assertEqual(run.call_args.args[0][-1], args.revision + ":deploy/ai-dev-browser/seccomp-chrome.json")
                 self.assertEqual(set(p.name for p in args.output.iterdir()), {"user-runtime.json", "browser.json", "release.json"})
                 with self.assertRaises(FileExistsError):

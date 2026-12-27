@@ -23,7 +23,7 @@ authority.setExtensions([{ name: 'basicConstraints', cA: true }, { name: 'keyUsa
 authority.sign(authorityKeys.privateKey, forge.md.sha256.create())
 
 /** Real signed owner capabilities keep the SDK's production validation active in lifecycle tests. */
-export function runtimeCredential(ownerId: string, isExpired = false): SessionCredential {
+export function runtimeCredential(ownerId: string, isExpired = false, dnsName = userRuntimeServerName(ownerId)): SessionCredential {
   const subjectId = `session-${randomUUID()}`
   const certificate = forge.pki.createCertificate()
   certificate.publicKey = leafKeys.publicKey
@@ -37,7 +37,7 @@ export function runtimeCredential(ownerId: string, isExpired = false): SessionCr
     { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
     { name: 'extKeyUsage', clientAuth: true, serverAuth: true },
     { name: 'subjectAltName', altNames: [
-      { type: 2, value: userRuntimeServerName(ownerId) },
+      { type: 2, value: dnsName },
       { type: 6, value: `nexus://agent/${subjectId}` },
       { type: 6, value: `nexus://owner/${ownerId}` },
     ] },

@@ -110,7 +110,7 @@ void test('discovery fences private display sockets, shared memory and process h
   }
   const debug = (targetContainerName: string) => ({ ...spec, ephemeralContainers: [{ name: 'debug', targetContainerName }] })
   assert.throws(() => checkPodStorage(name, debug('ai-dev-browser-worker')), /Unexpected browser/)
-  assert.equal(checkPodStorage(name, debug('runtime')), true)
+  assert.equal(checkPodStorage(name, debug('runtime')), 'local')
   for (const volume of ['browser-home', 'browser-tmp', 'browser-shm']) {
     const volumes = spec.volumes as Array<{ name: string }>
     const replaced = volumes.map(v => v.name === volume ? { name: volume, hostPath: { path: '/tmp' } } : v)
@@ -184,4 +184,97 @@ void test('a stopped allocation never replaces a missing retained browser volume
   kube.objects.set(key, claim)
   await resumed.resolve('alice')
   assert.equal((await resumed.inspectStorage('alice')).browserPvc?.uid, claim.metadata.uid)
+})
+
+const routed = { ...options, browser: { ...options.browser!, controller: true } }
+
+function controllerData(service: string, expired = false) {
+  const { caPem, certPem, keyPem } = runtimeCredential('alice', expired, service + '.' + options.namespace + '.svc')
+  return { 'server.pem': certPem.toString('base64'), 'server.key': keyPem.toString('base64'),
+    'controller-ca.pem': caPem.toString('base64') }
+}
+
+void test('the private controller selects its owner while the cohost retains its single NodePort', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  const resource = browserResourceName(name)
+  const secret = await issue('alice')
+  Object.assign(secret.data!, controllerData(resource))
+  await controller(routed).resolve('alice')
+  const service = kube.objects.get('service:' + resource)!
+  assert.deepEqual(service.spec, {
+    type: 'ClusterIP', selector: { app: 'moss-user-runtime', runtime: name },
+    ports: [{ name: 'controller', port: 8099, targetPort: 8099, protocol: 'TCP' }],
+  })
+  assert.equal((kube.objects.get('service:' + name)!.spec!.ports as unknown[]).length, 1)
+  const spec = kube.objects.get('pod:' + name)!.spec!
+  assert.equal(checkPodStorage(name, spec), 'controller')
+  const containers = spec.containers as Array<{ name: string; env: Array<{ name: string }> }>
+  const volumes = spec.volumes as Array<{ name: string }>
+  const [runtime, sidecar] = containers
+  const controllerEnv = 'AI_DEV_BROWSER_CONTROLLER_POD_IP'
+  assert(!JSON.stringify(runtime).includes(resource))
+  assert(!JSON.stringify(sidecar).includes('server.key'))
+  assert.throws(() => checkPodStorage(name, { ...spec, hostNetwork: true }), /Unexpected browser/)
+  assert.throws(() => checkPodStorage(name, { ...spec, volumes: volumes.filter(v => v.name !== 'browser-controller') }), /controller/)
+  for (const fieldPath of ['status.hostIP', 'metadata.name']) {
+    const env = sidecar!.env.map(e => e.name === controllerEnv ? { name: controllerEnv, valueFrom: { fieldRef: { fieldPath } } } : e)
+    assert.throws(() => checkPodStorage(name, { ...spec, containers: [runtime, { ...sidecar, env }] }), /controller/)
+  }
+  for (const alias of [{ secret: { secretName: resource } }, { projected: { sources: [{ secret: { name: resource } }] } }]) {
+    assert.throws(() => checkPodStorage(name, { ...spec, volumes: [...volumes, { name: 'alias', ...alias }] }), /credential/)
+  }
+  for (const extra of [{ volumeMounts: [{ name: 'browser-controller', mountPath: '/private' }] },
+    { envFrom: [{ secretRef: { name: resource } }] },
+    { env: [{ name: 'TLS', valueFrom: { secretKeyRef: { name: resource, key: 'server.key' } } }] }]) {
+    assert.throws(() => checkPodStorage(name, { ...spec, ephemeralContainers: [{ name: 'reader', ...extra }] }), /Unexpected browser/)
+  }
+  const good = structuredClone(service.spec!)
+  for (const bad of [{ type: 'NodePort' }, { externalIPs: ['192.0.2.1'] }, { selector: { runtime: 'bob' } },
+    { ports: [{ name: 'controller', port: 8099, targetPort: 8098, protocol: 'TCP' }] }]) {
+    service.spec = { ...good, ...bad }
+    await assert.rejects(controller(routed).resolve('alice'), /controller Service/)
+  }
+  service.spec = good
+  service.metadata.annotations!['moss.sudo.dev/runtime-owner'] = 'bob'
+  await assert.rejects(controller(routed).resolve('alice'), /another owner/)
+})
+
+void test('an invalid controller identity never drains a working loopback release', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  const resource = browserResourceName(name)
+  const secret = await issue('alice')
+  await controller().resolve('alice')
+  const original = kube.objects.get('pod:' + name)
+  const next = controller(routed)
+  const valid = controllerData(resource)
+  for (const wrong of [{}, controllerData('other'), controllerData(resource, true),
+    { ...valid, 'controller-ca.pem': valid['server.pem'] }, { ...valid, 'server.key': valid['server.pem'] }]) {
+    Object.assign(secret.data!, wrong)
+    await assert.rejects(next.upgrade('alice', async () => assert.fail('must not drain')), /controller identity/)
+    assert.equal(kube.objects.get('pod:' + name), original)
+    assert(!kube.objects.has('service:' + resource))
+  }
+  Object.assign(secret.data!, valid)
+  const uid = kube.objects.get('pvc:' + resource)!.metadata.uid
+  await next.upgrade('alice', async () => {})
+  assert.equal(checkPodStorage(name, kube.objects.get('pod:' + name)!.spec!), 'controller')
+  assert.equal(kube.objects.get('pvc:' + resource)!.metadata.uid, uid)
+})
+
+void test('controller replacement or Secret rotation during drain leaves the live Pod intact', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  const resource = browserResourceName(name)
+  const secret = await issue('alice')
+  Object.assign(secret.data!, controllerData(resource))
+  const current = controller(routed)
+  await current.resolve('alice')
+  const original = kube.objects.get('pod:' + name)
+  const service = kube.objects.get('service:' + resource)!
+  await assert.rejects(current.upgrade('alice', async () => { service.metadata.uid = randomUUID() }), /Service identity/)
+  assert.equal(kube.objects.get('pod:' + name), original)
+  await assert.rejects(current.upgrade('alice', async () => { secret.metadata.resourceVersion = '2' }), /credentials changed/)
+  assert.equal(kube.objects.get('pod:' + name), original)
 })

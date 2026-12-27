@@ -164,10 +164,29 @@ For each allocation the provisioning authority supplies a separate Secret
 named like the browser claim with the same runtime-owner and
 runtime-allocation annotations as the owner Pod. Use independent random
 host-token and ai-token values of at least 32 ASCII characters. Only the
-worker reads those values. The issuer refreshes the signed revocation.pem in
+worker container receives those values. Deliver the matching host-token to
+the Enterprise controller through its private credential store. The issuer refreshes the signed revocation.pem in
 the selected ConfigMap within its freshness window. The cohost reads the
 projected directory. Verify authenticated owner admission and revocation
 before exposing a candidate. Never copy model keys or Nexus identity to Chrome.
+
+The Kubernetes staging command enables `browser.controller`. The worker keeps
+MCP on 127.0.0.1:8098. The controller uses a separate ClusterIP Service
+at `https://<browser-resource>.<namespace>.svc:8099`. Resolve that DNS name
+from the controller and restrict ingress to the controller identity using
+the site's network policy. Never add a browser port to the Nexus NodePort.
+Omit `controller` in a tools-only deployment to keep the worker on loopback.
+
+Include `server.pem` with this exact Service DNS SAN, its unencrypted
+`server.key` and the dedicated `controller-ca.pem` in the allocation Secret.
+Only the sidecar receives the read-only projection under
+`/run/browser-controller` (root, Pod fsGroup 1000, mode 0440). The controller
+keeps its own client key, client certificate and trust root for the server.
+The allocator checks the certificate dates, DNS, matching key and Service
+ownership before drain. It checks the Secret version, Service and claims
+again before removing the Pod. Rotate certificates through a drained restart.
+Verify TLS, host authorization and live ingress from the controller namespace
+before enabling a placement. Staging issues no credentials and changes no ACLs.
 
 A browser release change goes through the normal drain and rollback. Drain
 active browser work as well as model work. Recheck both PVC UIDs before
@@ -196,8 +215,7 @@ approved private network, pass `--controller-ip` with the literal private
 address of this host and provision `controller-tls/` under the install
 root following the Enterprise worker contract. Restrict TCP 8099 to the
 registered controller. Staging neither opens the network nor issues a
-certificate. Keep the MCP listener on loopback. The Kubernetes manifest
-retains its local-only policy and does not publish a management endpoint.
+certificate. Keep the MCP listener on loopback.
 
 Enterprise owns Agent and Session selection, authorization and the viewer.
 The execution environment hosts the browser and enforces control. During
