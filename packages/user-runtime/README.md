@@ -15,13 +15,13 @@ The readiness callback must establish an authenticated owner connection. A TCP p
 
 ## Storage observations
 
-`runtime.forAllocation(allocationId).inspectStorage(ownerId)` reads the existing PVC and Pod through the controller's Kubernetes identity. It checks owner, allocation, namespace, resource name and the Pod's data-volume claim. Each present object supplies its actual UID, resourceVersion and deletion timestamp; an absent object is returned as `null`. The call reads only those two resources.
+`runtime.forAllocation(allocationId).inspectStorage(ownerId)` reads the existing PVC and Pod through the controller's Kubernetes identity. It checks owner, allocation, namespace, resource name and the Pod's data-volume claim. Each present object supplies its actual UID, resourceVersion and deletion timestamp; an absent object is returned as `null`. Browser-enabled allocations also return the separately observed browserPvc. No Secret reads are required.
 
-The PVC UID identifies the retained storage incarnation. Pod replacement has its own UID, and a replacement PVC with the same name has a new storage identity. Consumers use these observations with the native issuer's enrolled storage authority and original operation. The issuer checks the current binding at credential publication; the two Kubernetes reads are independent observations. Missing or terminating resources require lifecycle reconciliation before readiness.
+The PVC UID identifies the retained storage incarnation. Pod replacement has its own UID, and a replacement PVC with the same name has a new storage identity. Consumers use these observations with the native issuer's enrolled storage authority and original operation. The issuer checks the current binding at credential publication; the Kubernetes reads are independent observations. Missing or terminating resources require lifecycle reconciliation before readiness.
 
 Use `inspect` for release drift and `inspectStorage` for resource identity. `find` obtains an authenticated connection to an existing runtime and can renew credentials in its Secret. `resolve` also performs the existing provisioning lifecycle.
 
-`MOSS_RUNTIME_LIVE=1 node --import tsx test/live/runtimeStorageInspection.ts` accepts `{ ownerId, options }` on standard input and checks an existing allocation through the actual Kubernetes reader. Its receipt contains the observed PVC and Pod identities and the two resource reads. Package CI covers resource replacement, missing identity fields, owner/allocation boundaries, claim validation and refusal of mutation or credential calls.
+`MOSS_RUNTIME_LIVE=1 node --import tsx test/live/runtimeStorageInspection.ts` accepts `{ ownerId, options }` on standard input and checks an existing allocation through the actual Kubernetes reader. Its receipt contains the observed PVC and Pod identities and the resource reads. Package CI covers resource replacement, missing identity fields, owner/allocation boundaries, claim validation and refusal of mutation or credential calls.
 
 Resolving a live Pod with a different runtime or model backend throws `UserRuntimeUpdateRequiredError`, with reason `runtime` or `model-backend`. Consumers can offer an explicit owner update using `upgrade`; retrying ordinary startup does not apply the change. The existing Pod and configuration remain intact when resolution reports this error. Cached connections and controller restarts use the same error contract.
 
@@ -140,3 +140,55 @@ Lifecycle regressions use signed owner credentials with the SDK's production val
 `test/upgradeExpiredIdentity.test.ts` exercises actual mTLS failure, issuer renewal, authenticated drain and busy-runtime preservation. `USER_RUNTIME_LIVE=1 node --import tsx test/live/upgradeExpiredRuntime.ts config.private.json` creates a separate owned Pod against a real Kubernetes cluster, waits for its certificate to expire, upgrades it and verifies retained file bytes. The configuration supplies `options` and a private evidence `output` path. The live journey removes its Pod and identity and records its retained fixture volume for operator cleanup.
 
 `MOSS_RUNTIME_LIVE=1 MOSS_LIVE_NAMESPACE=moss-sessions MOSS_LIVE_KUBECONFIG=/private/kubeconfig node --import tsx test/live/secretRenewalSize.ts evidence.json` creates one isolated Secret containing 400 KiB of history. It verifies the legacy apply annotation limit with a server dry run, rejects wrong UID/version/owner patches without mutation, renews through the restricted controller's patch permission, verifies retained bytes and UID, and removes the fixture with a UID precondition. This journey was run against the real production cluster using the Moss account with `update=no`; it changes no runtime Pod, model configuration or RBAC.
+
+## Browser placement and ownership
+
+The unit of scheduling is one verified owner allocation. Multiple SudoCode
+Agents share its cohost. Set the trusted placement fragment produced by
+[owner_browser.py](../../tools/deploy/owner_browser.py) on UserPodOptions before
+creating the service. The site supplies the installed runsc RuntimeClass,
+a retained StorageClass with delayed binding, a pinned browser image and
+the issuer's ConfigMap name. The browser runs as a second application
+container in the same Pod. The Nexus Service still publishes only port 8443.
+Chrome and Xvfb start on demand. A worker restart drops all live leases.
+
+| Authority | Storage and lifetime |
+| --- | --- |
+| Nexus | Original owner allocation PVC. Only the runtime and its setup container mount it. |
+| Browser | A separate retained ReadWriteOnce PVC with the same StorageClass, mounted only in the browser container. The key is browserResourceName(userPodName(ownerId, allocationId)). |
+| Agent | The browser service derives a profile within that volume from the verified tenant, owner, Agent and environment when the owner opts in. Session IDs never select saved profiles. |
+| Session | One exclusive, revocable controller. Viewer state, temporary uploads, authorization, frames and pressed keys expire with the session. Closing a viewer keeps human control paused. |
+| External account | The business service keeps the account profile, fixed egress and login. An authorized Agent operates its existing browser only for the life of the business grant. |
+
+For each allocation the provisioning authority supplies a separate Secret
+named like the browser claim with the same runtime-owner and
+runtime-allocation annotations as the owner Pod. Use independent random
+host-token and ai-token values of at least 32 ASCII characters. Only the
+worker reads those values. The issuer refreshes the signed revocation.pem in
+the selected ConfigMap within its freshness window. The cohost reads the
+projected directory. Verify authenticated owner admission and revocation
+before exposing a candidate. Never copy model keys or Nexus identity to Chrome.
+
+A browser release change goes through the normal drain and rollback. Drain
+active browser work as well as model work. Recheck both PVC UIDs before
+cutover. A local retained volume pins recovery to its node. A missing
+previously enrolled claim requires reconciliation. Never adopt unknown
+temporary Chrome directories. The Pod network is shared. Enforce outbound
+policy and block raw debugging access from untrusted tasks before admission.
+
+For a native target the same staging command emits an auditable launchd
+LaunchAgent for the browser user's Aqua session on macOS, or a systemd unit
+for Linux. Install the adapter under the selected root, create its venv with
+the pinned ai-dev-browser revision and remote dependencies, and install
+Chrome (plus Xvfb on Linux). Reserve profiles and run for the private
+browser identity with mode 0700. Provision credentials/host-token and
+credentials/ai-token separately with owner-only permissions. Keep the
+adapter and venv read-only to that account. The release manifest contains
+file digests and no secrets. Staging never activates a service.
+
+Enterprise owns Agent and Session selection, authorization and the viewer.
+The execution environment hosts the browser and enforces control. During
+takeover, all Agent operations including tabs and files must stop. A fresh
+observation of the actual page precedes return. A stale grant never regains
+control. Both HTTP actions and live frames must resolve to that same owner
+allocation. No generic worker fallback is allowed on a binding failure.

@@ -1,0 +1,156 @@
+"""Stage a browser for one execution environment. Never contacts a live cluster or service."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+
+
+def checked_name(value):
+    if not isinstance(value, str) or len(value) > 253 or not all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+        for part in value.split(".")
+    ):
+        raise ValueError("Invalid resource name")
+    return value
+
+
+def placement(runtime, storage, image, revocation):
+    if runtime.get("kind") != "RuntimeClass" or runtime.get("handler") != "runsc":
+        raise ValueError("Expected a runsc RuntimeClass")
+    if (storage.get("kind") != "StorageClass" or storage.get("reclaimPolicy") != "Retain"
+            or storage.get("volumeBindingMode") != "WaitForFirstConsumer"):
+        raise ValueError("Expected retained storage with delayed binding")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)*/ai-dev-browser-worker@sha256:[0-9a-f]{64}", image):
+        raise ValueError("Pin the browser worker image by digest")
+    return {
+        "runtimeClassName": checked_name(runtime["metadata"]["name"]),
+        "storageClass": checked_name(storage["metadata"]["name"]),
+        "revocationConfigMap": checked_name(revocation),
+        "browser": {"image": image},
+    }
+
+
+def native_service(target, root, account, port):
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", account) or account == "root":
+        raise ValueError("Use the non-root browser identity")
+    if (len(Path(root).parts) < 3 or not re.fullmatch(r"/[a-zA-Z0-9_./-]+", root) or ".." in Path(root).parts
+            or str(Path(root)) != root or root.startswith("//")):
+        raise ValueError("Use an absolute, dedicated installation path")
+    if not 1024 <= port <= 65535:
+        raise ValueError("Use a non-privileged loopback port")
+    label = "com.sudoprivacy.owner-browser"
+    command = [root + "/venv/bin/python3", "-E", "-s", root + "/adapter/container_serve.py",
+               "--host", "127.0.0.1", "--port", str(port),
+               "--managed-profiles", root + "/profiles"]
+    if target == "macos":
+        command += ["--display", "native", "--credential-directory", root + "/credentials",
+                    "--profile-root", root + "/run", "--temporary-sessions"]
+        # Loaded in the browser account's GUI bootstrap domain. A daemon cannot own its Aqua windows.
+        return label + ".plist", plistlib.dumps({
+            "Label": label, "ProgramArguments": command, "LimitLoadToSessionType": "Aqua",
+            "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
+            "ThrottleInterval": 10, "Umask": 0o077,
+        })
+    if target != "linux":
+        raise ValueError("Unknown native placement")
+    command += ["--display", "x11", "--credential-directory", "%d",
+                "--profile-root", "/run/sudo-owner-browser", "--temporary-sessions"]
+    return "sudo-owner-browser.service", f"""[Unit]
+Description=Owner browser
+After=network.target
+[Service]
+Type=simple
+User={account}
+UMask=0077
+RuntimeDirectory=sudo-owner-browser
+RuntimeDirectoryMode=0700
+StateDirectory=sudo-owner-browser
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/sudo-owner-browser
+LoadCredential=host-token:{root}/credentials/host-token
+LoadCredential=ai-token:{root}/credentials/ai-token
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths={root}/profiles
+ExecStart={' '.join(command)}
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=multi-user.target
+""".encode()
+
+
+def stage(args):
+    site = json.loads(args.site.read_text())
+    if set(site) != {"placements"} or not isinstance(site["placements"], list) or args.target not in site["placements"]:
+        raise ValueError("Placement is not enabled at this site")
+    if not re.fullmatch("[0-9a-f]{40}", args.revision):
+        raise ValueError("Pin an Enterprise commit")
+
+    def source(path):
+        return subprocess.check_output(["git", "-C", str(args.enterprise), "show",
+                                        args.revision + ":deploy/ai-dev-browser/" + path])
+
+    def encoded(value):
+        return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
+
+    files = {}
+    if args.target == "kubernetes":
+        if not all([args.runtime, args.storage, args.image, args.crl_config_map]) or args.root or args.account or args.port:
+            raise ValueError("Provide only runtime, storage, image and issuer ConfigMap for Kubernetes")
+        fragment = placement(json.loads(args.runtime.read_text()), json.loads(args.storage.read_text()),
+                             args.image, args.crl_config_map)
+        files["user-runtime.json"] = encoded(fragment)
+        files["browser.json"] = source("seccomp-chrome.json")
+        if json.loads(files["browser.json"]).get("defaultAction") != "SCMP_ACT_ERRNO":
+            raise ValueError("Unexpected Chrome seccomp default")
+    else:
+        if not args.root or not args.account or any([args.runtime, args.storage, args.image, args.crl_config_map]):
+            raise ValueError("Provide only root, account and optional local port for native placement")
+        name, content = native_service(args.target, args.root, args.account, 8098 if args.port is None else args.port)
+        files[name] = content
+        for script in ("container_serve.py", "hosted_worker.py", "multi_session.py"):
+            files["adapter/" + script] = source(script)
+        if b"--credential-directory" not in files["adapter/container_serve.py"]:
+            raise ValueError("Enterprise version lacks native credential delivery")
+        link = subprocess.check_output(["git", "-C", str(args.enterprise), "ls-tree",
+                                        args.revision, "ai-dev-browser"], text=True)
+        if not re.fullmatch(r"160000 commit [0-9a-f]{40}\tai-dev-browser\n?", link):
+            raise ValueError("Missing pinned ai-dev-browser source")
+        files["native.json"] = encoded({"account": args.account, "root": args.root,
+                                        "aiDevBrowser": link.split()[2]})
+    files["release.json"] = encoded({"enterprise": args.revision, "placement": args.target,
+                                     "sha256": {path: hashlib.sha256(data).hexdigest()
+                                                for path, data in files.items()}})
+    args.output.mkdir(mode=0o700)
+    for path, data in files.items():
+        target = args.output / path
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--site", type=Path, required=True)
+    parser.add_argument("--enterprise", type=Path, required=True)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--target", choices=("kubernetes", "linux", "macos"), required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--storage", type=Path)
+    parser.add_argument("--image")
+    parser.add_argument("--crl-config-map")
+    parser.add_argument("--account")
+    parser.add_argument("--root")
+    parser.add_argument("--port", type=int)
+    stage(parser.parse_args())
+
+
+if __name__ == "__main__":
+    main()

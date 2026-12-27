@@ -1,3 +1,4 @@
+import { BrowserSidecarSchema, browserResourceName, browserSidecar, checkPodStorage, type BrowserSidecar } from './browserSidecar.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
@@ -51,6 +52,8 @@ export interface UserPodOptions {
   kubeconfig?: string
   storageClass: string
   storageSize?: string
+  revocationConfigMap?: string
+  browser?: BrowserSidecar
   runtimeClassName?: string
   cpuLimit?: string
   memoryLimit?: string
@@ -109,6 +112,7 @@ export interface UserPodStorageInspection {
   namespace: string
   pvc: UserRuntimeResourceObservation | null
   pod: UserRuntimeResourceObservation | null
+  browserPvc?: UserRuntimeResourceObservation | null
 }
 
 const StorageObservationMetadata = z.object({
@@ -157,13 +161,15 @@ function userPodManifests(ownerId: string, options: UserPodOptions) {
   const name = userPodName(ownerId, options.allocationId)
   const metadata = { name, namespace: options.namespace, labels: { app: APP_LABEL, runtime: name },
     annotations: { [OWNER_ANNOTATION]: ownerId, [ALLOCATION_ANNOTATION]: options.allocationId ?? PRIMARY_ALLOCATION } }
+  const browser = options.browser && browserSidecar(name, options.browser, options.imagePullPolicy ?? 'IfNotPresent')
   const container = {
     name: 'runtime', image: options.image, imagePullPolicy: options.imagePullPolicy ?? 'IfNotPresent',
     command: ['nexusd-cohost'],
     args: ['--data-dir', `${DATA_ROOT}/nexus`, '--root-path', `${DATA_ROOT}/files`,
       '--plugin-dir', '/opt/scode-plugins', '--bind-addr', `0.0.0.0:${RUNTIME_PORT}`,
       'serve-user', '--owner', ownerId, '--credential', '/runtime-identity',
-      '--backend-config', '/runtime-config/backend-config.json'],
+      '--backend-config', '/runtime-config/backend-config.json',
+      ...(options.revocationConfigMap ? ['--crl-file', '/runtime-revocation/revocation.pem'] : [])],
     env: [{ name: 'SCODE_GLOBAL_CONFIG_DIR', value: `${DATA_ROOT}/scode` },
       { name: 'SCODE_CHECK_UPDATES', value: '0' }, { name: 'HOME', value: '/home/agent' },
       { name: POLICY_ENVIRONMENT, value: `/runtime-config/${POLICY_FILENAME}` }],
@@ -172,14 +178,15 @@ function userPodManifests(ownerId: string, options: UserPodOptions) {
     securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] } },
     volumeMounts: [{ name: 'data', mountPath: DATA_ROOT }, { name: 'home', mountPath: '/home/agent' },
       { name: 'credentials', mountPath: '/runtime-identity', readOnly: true },
-      { name: 'configuration', mountPath: '/runtime-config', readOnly: true }],
+      { name: 'configuration', mountPath: '/runtime-config', readOnly: true },
+      ...(options.revocationConfigMap ? [{ name: 'revocation', mountPath: '/runtime-revocation', readOnly: true }] : [])],
     readinessProbe: { tcpSocket: { port: RUNTIME_PORT }, initialDelaySeconds: 1, periodSeconds: 2 },
   }
   const spec = {
     automountServiceAccountToken: false, restartPolicy: 'Always',
     runtimeClassName: options.runtimeClassName ?? 'gvisor',
     securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000 },
-    containers: [container, ...(options.egressAnalyzer ? [{
+    containers: [container, ...(browser ? [browser.container] : []), ...(options.egressAnalyzer ? [{
       name: 'egress-analyzer', image: options.egressAnalyzer.image,
       imagePullPolicy: options.imagePullPolicy ?? 'IfNotPresent',
       command: ['gunicorn', '--workers', '1', '--bind', '127.0.0.1:59080', '--timeout', '60', 'sudo_analyzer:create_app()'],
@@ -207,6 +214,9 @@ function userPodManifests(ownerId: string, options: UserPodOptions) {
     }],
     imagePullSecrets: (options.imagePullSecrets ?? []).map(name => ({ name })),
     volumes: [{ name: 'data', persistentVolumeClaim: { claimName: name } },
+      ...(browser?.volumes ?? []),
+      ...(options.revocationConfigMap ? [{ name: 'revocation', configMap: { name: options.revocationConfigMap,
+        items: [{ key: 'revocation.pem', path: 'revocation.pem' }] } }] : []),
       { name: 'home', emptyDir: {} }, { name: 'credentials', secret: { secretName: name } },
       { name: 'configuration', secret: { secretName: name, items: [
         { key: 'sudocode.json', path: 'sudocode.json' },
@@ -250,7 +260,12 @@ export class UserPodService {
   constructor(private readonly options: UserPodOptions, private readonly resources = kubernetesResources(options),
     private readonly ready: UserRuntimeReady) {
     this.options = { ...options, allocationId: allocationName(options.allocationId ?? PRIMARY_ALLOCATION) }
+    if (options.browser !== undefined) this.options.browser = BrowserSidecarSchema.parse(options.browser)
     if (typeof ready !== 'function') throw new Error('User runtimes require authenticated readiness verification')
+    if (options.revocationConfigMap !== undefined) {
+      this.options.revocationConfigMap = z.string().max(253).regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/).parse(options.revocationConfigMap)
+    }
+    if (options.browser && !options.revocationConfigMap) throw new Error('Browser placement requires the signed runtime revocation list')
     if (!options.image || !options.storageClass) throw new Error('User Pods require an image and retained storage')
     if (options.egressAnalyzer && options.egressAnalyzerRelay) throw new Error('Choose a dedicated analyzer or a node analyzer relay')
     if (options.egressAnalyzerRelay && (!options.egressAnalyzerRelay.image ||
@@ -310,13 +325,7 @@ export class UserPodService {
       throw new Error('User runtime resource belongs to another allocation')
     }
     if (kind === 'pod' && resource?.spec) {
-      const volumes = z.array(z.object({ name: z.string(), persistentVolumeClaim: z.object({
-        claimName: z.string(), readOnly: z.boolean().optional(),
-      }).optional() })).parse(resource.spec.volumes)
-      const claims = volumes.filter(volume => volume.persistentVolumeClaim)
-      if (claims.length !== 1 || claims[0]!.name !== 'data' || claims[0]!.persistentVolumeClaim!.claimName !== name || claims[0]!.persistentVolumeClaim!.readOnly) {
-        throw new Error('User runtime data volume does not belong to this allocation')
-      }
+      checkPodStorage(name, resource.spec)
     }
     return resource
   }
@@ -344,23 +353,24 @@ export class UserPodService {
     const selected = this.runtimeForOwner(ownerId)
     if (selected) return selected.inspectStorage(ownerId)
     const name = userPodName(ownerId, this.options.allocationId)
-    const observe = async (kind: 'pvc' | 'pod'): Promise<UserRuntimeResourceObservation | null> => {
-      const resource = await this.readAllocationResource(kind, name)
+    const observe = async (kind: 'pvc' | 'pod', resourceName = name): Promise<UserRuntimeResourceObservation | null> => {
+      const resource = await this.readAllocationResource(kind, resourceName)
       if (!resource) return null
       if (resource.metadata.annotations?.[OWNER_ANNOTATION] !== ownerId) {
         throw new Error('User runtime storage resource belongs to another owner')
       }
       const metadata = StorageObservationMetadata.parse(resource.metadata)
-      if (metadata.name !== name || metadata.namespace !== this.options.namespace) {
+      if (metadata.name !== resourceName || metadata.namespace !== this.options.namespace) {
         throw new Error('User runtime storage resource differs from the requested location')
       }
       if (kind === 'pod' && !resource.spec) throw new Error('User Pod data volume is unavailable')
       return { name: metadata.name, uid: metadata.uid, resourceVersion: metadata.resourceVersion,
         deletionTimestamp: metadata.deletionTimestamp ?? null }
     }
-    const [pvc, pod] = await Promise.all([observe('pvc'), observe('pod')])
+    const [pvc, pod, browserPvc] = await Promise.all([observe('pvc'), observe('pod'),
+      this.options.browser ? observe('pvc', browserResourceName(name)) : undefined])
     return { ownerId, allocationId: this.options.allocationId ?? PRIMARY_ALLOCATION,
-      namespace: this.options.namespace, pvc, pod }
+      namespace: this.options.namespace, pvc, pod, ...(browserPvc !== undefined ? { browserPvc } : {}) }
   }
 
   /** Every owner allocation with a Pod in this namespace, for fleet views. It provisions nothing. */
@@ -447,8 +457,12 @@ export class UserPodService {
         }
         await this.assertUpgradePod(ownerId, pod)
       }
+      const usesBrowser = pod?.spec && checkPodStorage(name, pod.spec)
+      const browserUid = (this.options.browser || usesBrowser)
+        ? await this.ensureBrowser(ownerId, userPodManifests(ownerId, this.options).claim, Boolean(usesBrowser)) : undefined
       await drain(previous)
       if (pod) await this.assertUpgradePod(ownerId, pod)
+      if (browserUid) await this.assertBrowserVolume(name, browserUid)
       const connection = this.connections.get(ownerId)
       if (connection) await (await connection).close()
       this.connections.delete(ownerId)
@@ -464,7 +478,7 @@ export class UserPodService {
         await this.resources.remove('pods', name, pod.metadata.uid!)
         await this.waitForPodRemoval(name)
       }
-      const next = this.open(ownerId, configuration)
+      const next = this.open(ownerId, configuration, undefined, browserUid)
       this.connections.set(ownerId, next)
       try { return (await next).config }
       catch (error) {
@@ -481,7 +495,7 @@ export class UserPodService {
               await this.resources.remove('pods', name, failed.metadata.uid)
               await this.waitForPodRemoval(name)
             }
-            const restored = this.open(ownerId, saved, pod)
+            const restored = this.open(ownerId, saved, pod, browserUid)
             this.connections.set(ownerId, restored)
             await restored
           } catch (rollbackError) {
@@ -704,7 +718,50 @@ export class UserPodService {
     }
   }
 
-  private async open(ownerId: string, suppliedConfiguration?: Record<string, string>, previousPod?: K8sResource): Promise<UserPodConnection> {
+  private async assertBrowserVolume(runtime: string, uid: string) {
+    const volume = await this.readAllocationResource('pvc', browserResourceName(runtime))
+    if (volume?.metadata.uid !== uid || volume.metadata.deletionTimestamp) throw new Error('Browser volume identity changed')
+  }
+
+  /** Check before drain and again before attaching, including rollback to an earlier Pod spec. */
+  private async ensureBrowser(ownerId: string, claim: ReturnType<typeof userPodManifests>['claim'],
+    required: boolean, expectedUid?: string): Promise<string> {
+    const name = browserResourceName(claim.metadata.name)
+    const read = async (kind: 'secret' | 'pvc') => {
+      const object = await this.readAllocationResource(kind, name)
+      if (object && (object.metadata.name !== name || object.metadata.namespace !== this.options.namespace ||
+          object.metadata.annotations?.[OWNER_ANNOTATION] !== ownerId || !object.metadata.uid || object.metadata.deletionTimestamp)) {
+        throw new Error('Browser resource belongs to another owner or is terminating')
+      }
+      return object
+    }
+    const [secret, storage] = await Promise.all([read('secret'), read('pvc')])
+    const [host, ai] = ['host-token', 'ai-token'].map(key => Buffer.from(secret?.data?.[key] ?? '', 'base64').toString().trim())
+    if (!host || !ai || host.length < 32 || ai.length < 32 || host === ai) {
+      throw new Error('Browser requires distinct owner credentials')
+    }
+    if (!storage) {
+      if (required || expectedUid) {
+        throw new Error('Running browser has lost its retained volume')
+      }
+      try {
+        await this.resources.write({ ...claim, metadata: { ...claim.metadata, name } }, 'create')
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('AlreadyExists')) throw error
+      }
+    }
+    const current = storage ?? await read('pvc')
+    if (expectedUid && current?.metadata.uid !== expectedUid) throw new Error('Browser volume identity changed')
+    if (!current?.metadata.uid || current.spec?.storageClassName !== this.options.storageClass ||
+        current.spec.volumeMode === 'Block' || current.status?.phase === 'Lost' ||
+        !Array.isArray(current.spec.accessModes) || current.spec.accessModes.length !== 1 ||
+        current.spec.accessModes[0] !== 'ReadWriteOnce') {
+      throw new Error('Browser requires its retained filesystem volume')
+    }
+    return current.metadata.uid
+  }
+
+  private async open(ownerId: string, suppliedConfiguration?: Record<string, string>, previousPod?: K8sResource, browserUid?: string): Promise<UserPodConnection> {
     const manifests = userPodManifests(ownerId, this.options)
     if (previousPod) {
       if (previousPod.metadata.annotations?.[OWNER_ANNOTATION] !== ownerId || !previousPod.spec) throw new Error('Runtime rollback requires the observed owner Pod')
@@ -749,6 +806,9 @@ export class UserPodService {
     if (existingPod && saved['backend-config.json'] !== configuration['backend-config.json']) {
       throw new UserRuntimeUpdateRequiredError('model-backend')
     }
+    const browser = checkPodStorage(name, manifests.pod.spec)
+    if (existingPod?.spec && browser !== checkPodStorage(name, existingPod.spec)) throw new UserRuntimeUpdateRequiredError('runtime')
+    if (browser) await this.ensureBrowser(ownerId, manifests.claim, Boolean(existingPod || previousPod), browserUid)
     await ensureCreated('pvc', manifests.claim)
     let updates = Promise.resolve()
     const refresh = (replacement?: Record<string, string> | ((current: Record<string, string>) => Record<string, string>)) => {
