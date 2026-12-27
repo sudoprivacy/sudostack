@@ -137,3 +137,23 @@ void test('loss before drain or replacement during drain never deletes the live 
   await assert.rejects(runtime.upgrade('alice', async () => { claim.metadata.uid = randomUUID() }), /identity changed/)
   assert.equal(kube.objects.get('pod:' + name), pod)
 })
+
+void test('a stopped allocation never replaces a missing retained browser volume', async t => {
+  const { kube, controller, issue } = setup(t)
+  const runtime = controller()
+  const name = userPodName('alice')
+  await issue('alice')
+  await runtime.resolve('alice')
+  await runtime.retire('alice')
+  const key = 'pvc:' + browserResourceName(name)
+  const claim = kube.objects.get(key)!
+  kube.objects.delete(key)
+  const resumed = controller()
+  await assert.rejects(resumed.resolve('alice'), /lost its retained volume/)
+  await assert.rejects(resumed.upgrade('alice', async () => assert.fail('must not drain')), /lost its retained volume/)
+  assert(!kube.objects.has(key))
+  assert(!kube.objects.has('pod:' + name))
+  kube.objects.set(key, claim)
+  await resumed.resolve('alice')
+  assert.equal((await resumed.inspectStorage('alice')).browserPvc?.uid, claim.metadata.uid)
+})

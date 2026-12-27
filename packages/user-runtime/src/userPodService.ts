@@ -457,9 +457,12 @@ export class UserPodService {
         }
         await this.assertUpgradePod(ownerId, pod)
       }
-      const usesBrowser = pod?.spec && checkPodStorage(name, pod.spec)
+      // A stopped allocation cannot prove that it has never had a browser.
+      // Only a fresh allocation or a verified live Pod without a browser may
+      // provision a new claim. A missing retained claim needs reconciliation.
+      const usesBrowser = pod?.spec ? checkPodStorage(name, pod.spec) : undefined
       const browserUid = (this.options.browser || usesBrowser)
-        ? await this.ensureBrowser(ownerId, userPodManifests(ownerId, this.options).claim, Boolean(usesBrowser)) : undefined
+        ? await this.ensureBrowser(ownerId, userPodManifests(ownerId, this.options).claim, usesBrowser) : undefined
       await drain(previous)
       if (pod) await this.assertUpgradePod(ownerId, pod)
       if (browserUid) await this.assertBrowserVolume(name, browserUid)
@@ -725,7 +728,7 @@ export class UserPodService {
 
   /** Check before drain and again before attaching, including rollback to an earlier Pod spec. */
   private async ensureBrowser(ownerId: string, claim: ReturnType<typeof userPodManifests>['claim'],
-    required: boolean, expectedUid?: string): Promise<string> {
+    required: boolean | undefined, expectedUid?: string): Promise<string> {
     const name = browserResourceName(claim.metadata.name)
     const read = async (kind: 'secret' | 'pvc') => {
       const object = await this.readAllocationResource(kind, name)
@@ -741,8 +744,10 @@ export class UserPodService {
       throw new Error('Browser requires distinct owner credentials')
     }
     if (!storage) {
-      if (required || expectedUid) {
-        throw new Error('Running browser has lost its retained volume')
+      const retained = required ?? (await this.readAllocationResource('pvc', claim.metadata.name)
+        || await this.readAllocationResource('secret', claim.metadata.name))
+      if (retained || expectedUid) {
+        throw new Error('Browser allocation has lost its retained volume')
       }
       try {
         await this.resources.write({ ...claim, metadata: { ...claim.metadata, name } }, 'create')
@@ -794,7 +799,7 @@ export class UserPodService {
       [POLICY_FILENAME]: JSON.stringify(createEgressPolicy()) }
     const savedSecret = await assertOwner('secret')
     await assertOwner('service')
-    await assertOwner('pvc')
+    const existingClaim = await assertOwner('pvc')
     const saved: Record<string, string> = {}
     for (const key of Object.keys(defaults)) {
       const encoded = savedSecret?.data?.[key]
@@ -808,7 +813,7 @@ export class UserPodService {
     }
     const browser = checkPodStorage(name, manifests.pod.spec)
     if (existingPod?.spec && browser !== checkPodStorage(name, existingPod.spec)) throw new UserRuntimeUpdateRequiredError('runtime')
-    if (browser) await this.ensureBrowser(ownerId, manifests.claim, Boolean(existingPod || previousPod), browserUid)
+    if (browser) await this.ensureBrowser(ownerId, manifests.claim, Boolean(existingPod || previousPod || savedSecret || existingClaim), browserUid)
     await ensureCreated('pvc', manifests.claim)
     let updates = Promise.resolve()
     const refresh = (replacement?: Record<string, string> | ((current: Record<string, string>) => Record<string, string>)) => {
