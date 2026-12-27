@@ -175,6 +175,11 @@ cutover. A local retained volume pins recovery to its node. A missing
 previously enrolled claim requires reconciliation. Never adopt unknown
 temporary Chrome directories. The Pod network is shared. Enforce outbound
 policy and block raw debugging access from untrusted tasks before admission.
+Keep the worker's home, temporary directory and shared memory on dedicated
+emptyDir volumes. Discovery rejects a second mount, host PID or IPC,
+shared process namespaces and [debug containers targeting the worker](https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/#debugging-with-an-ephemeral-debug-container).
+Restrict Pod mutation and debug access in cluster policy as well. Discovery
+only verifies the observed Pod when the controller checks it.
 
 For a native target the same staging command emits an auditable launchd
 LaunchAgent for the browser user's Aqua session on macOS, or a systemd unit

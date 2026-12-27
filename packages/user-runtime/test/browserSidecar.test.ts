@@ -98,6 +98,34 @@ void test('discovery rejects relabeled, missing and multiply mounted browser vol
   await assert.rejects(service.inspectStorage('alice'), /Browser volume/)
 })
 
+void test('discovery fences private display sockets, shared memory and process handles', async t => {
+  const { kube, controller, issue } = setup(t)
+  await issue('alice')
+  const service = controller()
+  await service.resolve('alice')
+  const name = userPodName('alice')
+  const spec = kube.objects.get('pod:' + name)!.spec!
+  for (const flag of ['hostPID', 'hostIPC', 'shareProcessNamespace']) {
+    assert.throws(() => checkPodStorage(name, { ...spec, [flag]: true }), /Unexpected browser/)
+  }
+  const debug = (targetContainerName: string) => ({ ...spec, ephemeralContainers: [{ name: 'debug', targetContainerName }] })
+  assert.throws(() => checkPodStorage(name, debug('ai-dev-browser-worker')), /Unexpected browser/)
+  assert.equal(checkPodStorage(name, debug('runtime')), true)
+  for (const volume of ['browser-home', 'browser-tmp', 'browser-shm']) {
+    const volumes = spec.volumes as Array<{ name: string }>
+    const replaced = volumes.map(v => v.name === volume ? { name: volume, hostPath: { path: '/tmp' } } : v)
+    assert.throws(() => checkPodStorage(name, { ...spec, volumes: replaced }), /Unexpected browser/)
+    for (const group of ['initContainers', 'ephemeralContainers', 'containers']) {
+      const existing = (spec[group] as object[] | undefined) ?? []
+      const reader = { name: 'other', volumeMounts: [{ name: volume, mountPath: '/copy', readOnly: true }] }
+      assert.throws(() => checkPodStorage(name, { ...spec, [group]: [...existing, reader] }), /Unexpected browser/)
+    }
+  }
+  const sidecar = (spec.containers as Array<{ volumeMounts: Array<{ name: string; mountPath: string }> }>)[1]!
+  sidecar.volumeMounts.find(v => v.name === 'browser-tmp')!.mountPath = '/other'
+  await assert.rejects(service.inspectStorage('alice'), /Unexpected browser/)
+})
+
 void test('worker upgrades use normal drain, preserve both claims and restore the old sidecar on failure', async t => {
   const { kube, controller, issue } = setup(t)
   const name = userPodName('alice')
