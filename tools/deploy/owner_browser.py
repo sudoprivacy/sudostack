@@ -115,7 +115,7 @@ def stage(args):
             raise ValueError("Provide only root, account and optional local port for native placement")
         name, content = native_service(args.target, args.root, args.account, 8098 if args.port is None else args.port)
         files[name] = content
-        for script in ("container_serve.py", "hosted_worker.py", "multi_session.py"):
+        for script in ("container_serve.py", "hosted_worker.py", "multi_session.py", "engine_browser.py"):
             files["adapter/" + script] = source(script)
         if b"--credential-directory" not in files["adapter/container_serve.py"]:
             raise ValueError("Enterprise version lacks native credential delivery")

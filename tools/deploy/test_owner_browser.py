@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import plistlib
@@ -30,6 +31,30 @@ class OwnerBrowserTest(unittest.TestCase):
         ]:
             with self.subTest(runtime=runtime, storage=storage, image=image, issuer=issuer), self.assertRaises(ValueError):
                 browser.placement(runtime, storage, image, issuer)
+
+    def test_native_release_stages_the_execution_adapter_from_one_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "site").write_text(json.dumps({"placements": ["macos", "linux"]}))
+
+            def pinned(command, **kwargs):
+                if "ls-tree" in command:
+                    self.assertEqual(command[-2], "b" * 40)
+                    return "160000 commit " + "a" * 40 + "\tai-dev-browser\n"
+                self.assertTrue(command[-1].startswith("b" * 40 + ":deploy/ai-dev-browser/"))
+                return ("--credential-directory " + command[-1]).encode()
+
+            for target in ["macos", "linux"]:
+                args = argparse.Namespace(site=root / "site", output=root / target, enterprise=root,
+                                          revision="b" * 40, image=None, crl_config_map=None, storage=None,
+                                          runtime=None, target=target, root="/opt/owner-browser",
+                                          account="browser", port=None)
+                with patch("subprocess.check_output", side_effect=pinned):
+                    browser.stage(args)
+                files = json.loads((args.output / "release.json").read_bytes())["sha256"]
+                name = "adapter/engine_browser.py"
+                self.assertEqual(files[name], hashlib.sha256((args.output / name).read_bytes()).hexdigest())
+                self.assertNotIn("credentials", files)
 
     def test_native_services_have_private_credentials_and_no_public_listener(self):
         root = "/opt/owner-browser"
