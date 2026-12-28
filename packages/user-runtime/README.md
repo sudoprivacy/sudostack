@@ -175,9 +175,18 @@ flowchart TB
   API <-->|ACP| HOST
   API <-.->|View and control · mTLS| LOCAL
 
-  CO --- DATA[("Nexus PVC")]
-  SIDE --- PROFILES[("Browser PVC<br/>Agent A profile<br/>Agent B profile")]
+  subgraph VOLUMES["Cloud · persistent storage"]
+    DATA[("Nexus data<br/>Existing volume")]
+    PROFILES[("Browser profiles<br/>Separate volume<br/>Agent A · Agent B")]
+  end
+  CO --- DATA
+  SIDE --- PROFILES
 ```
+
+Each cloud environment already has
+a Kubernetes PersistentVolumeClaim (PVC) for Nexus data. Enabling the
+sidecar adds one browser PVC for that environment. Agents A and B have
+separate profile directories on it. Replacing the Pod reuses both volumes.
 
 SudoCloud and Kubernetes deployments of SudoPrivate share the
 [Pod builder](src/userPodService.ts) and [sidecar isolation tests](test/browserSidecar.test.ts).
@@ -195,8 +204,8 @@ publishes only port 8443. A worker restart drops all live leases.
 
 | Authority | Storage and lifetime |
 | --- | --- |
-| Nexus | Original owner allocation PVC. Only the runtime and its setup container mount it. |
-| Browser | A separate retained ReadWriteOnce PVC with the same StorageClass, mounted only in the browser container. The key is browserResourceName(userPodName(ownerId, allocationId)). |
+| Nexus | Only the runtime and its setup container mount the Nexus volume. |
+| Browser | Only the browser container mounts the retained ReadWriteOnce volume. Its claim uses the Nexus StorageClass and the name `browserResourceName(userPodName(ownerId, allocationId))`. |
 | Agent | The browser service derives a profile within that volume from the verified tenant, owner, Agent and environment when the owner opts in. Session IDs never select saved profiles. |
 | Session | One exclusive, revocable controller. Viewer state, temporary uploads, authorization, frames and pressed keys expire with the session. Closing a viewer keeps human control paused. |
 | External account | The business service keeps the account profile, fixed egress and login. An authorized Agent operates its existing browser only for the life of the business grant. |
