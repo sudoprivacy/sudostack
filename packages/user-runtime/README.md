@@ -183,10 +183,17 @@ flowchart TB
   SIDE --- PROFILES
 ```
 
-Each cloud environment already has
-a Kubernetes PersistentVolumeClaim (PVC) for Nexus data. Enabling the
-sidecar adds one browser PVC for that environment. Agents A and B have
-separate profile directories on it. Replacing the Pod reuses both volumes.
+A Kubernetes PersistentVolumeClaim (PVC) requests persistent storage.
+Each cloud environment already has one for Nexus data. A new environment
+with the browser sidecar gets a second claim. Only the sidecar mounts
+that volume, with separate profile directories for Agents A and B.
+Replacing the Pod reuses both volumes.
+
+When upgrading an existing environment, check where its profiles live.
+[Moss 0.1.103](https://github.com/sudoprivacy/moss/blob/d0b84d4c8fd5905d9ec3f7c160f2ce633f535d0d/src/server/browser/browserWorkerRegistry.ts#L37-L94)
+mounted a Docker volume at `/profile` per organization and user. The
+sidecar cannot infer which Agent owns that profile. Enabling it does
+not import existing logins. Verify ownership before migrating a profile.
 
 SudoCloud and Kubernetes deployments of SudoPrivate share the
 [Pod builder](src/userPodService.ts) and [sidecar isolation tests](test/browserSidecar.test.ts).
