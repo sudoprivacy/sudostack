@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test, type TestContext } from 'node:test'
 import { NexusZoneApiClient } from '@nexus-ai-fs/vfs-client'
-import { browserResourceName, checkPodStorage } from '../src/browserSidecar.js'
+import { browserResourceName, browserSidecar, checkPodStorage } from '../src/browserSidecar.js'
 import { UserPodService, userPodName, UserRuntimeUpdateRequiredError, type UserPodOptions } from '../src/userPodService.js'
 import { runtimeCredential } from './runtimeCredential.js'
 import { userPodPlatform } from './userPodPlatform.js'
@@ -60,6 +60,20 @@ void test('allocation selects both claims and only its worker gets profiles and 
     assert.deepEqual((kube.objects.get('service:' + name)!.spec!.ports as { name: string }[]).map(p => p.name), ['nexus'])
   }
   assert.equal(uids.size, 6)
+})
+
+void test('sidecar health uses the private listener without launching Python or consulting a proxy', () => {
+  for (const controller of [false, true]) {
+    const { container } = browserSidecar('alice', { image: image('a'), controller }, 'Never')
+    for (const probe of [container.startupProbe, container.livenessProbe]) {
+      const cmd = probe.exec.command
+      assert.equal(cmd[0], 'curl')
+      assert.equal(cmd[1], '-q')
+      assert.equal(cmd.at(-1), 'http://127.0.0.1:8098/healthz')
+      assert.equal(cmd[cmd.indexOf('--noproxy') + 1], '*')
+      assert.ok(Number(cmd[cmd.indexOf('--max-time') + 1]) < probe.timeoutSeconds)
+    }
+  }
 })
 
 void test('untrusted placement and malformed or misplaced grants fail before provisioning', async t => {

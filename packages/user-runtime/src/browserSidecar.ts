@@ -32,9 +32,13 @@ export function browserResourceName(name: string) { return name + '-browser' }
 export function browserSidecar(name: string, options: BrowserSidecar, imagePullPolicy: string) {
   const resource = browserResourceName(name)
   const secret = (key: string) => ({ secretKeyRef: { name: resource, key } })
-  const check = { exec: { command: ['python3', '-c',
-    "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8098/healthz',timeout=2).close()"] },
-    timeoutSeconds: 4, periodSeconds: 15 }
+  // The health listener is Pod-local. Keep probes independent of browser
+  // egress settings and avoid starting a Python interpreter on every check.
+  const check = {
+    exec: { command: ['curl', '-q', '--noproxy', '*', '-fsS', '--max-time', '2',
+      '-o', '/dev/null', 'http://127.0.0.1:8098/healthz'] },
+    timeoutSeconds: 4, periodSeconds: 15,
+  }
   return {
     container: {
       name: worker, image: options.image, imagePullPolicy,

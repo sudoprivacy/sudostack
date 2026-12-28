@@ -228,7 +228,10 @@ projected directory. Verify authenticated owner admission and revocation
 before exposing a candidate. Never copy model keys or Nexus identity to Chrome.
 
 The Kubernetes staging command enables `browser.controller`. The worker keeps
-MCP on 127.0.0.1:8098. The controller uses a separate ClusterIP Service
+MCP on 127.0.0.1:8098. Startup and liveness checks use the browser
+image's curl against the loopback health endpoint, with proxy settings
+and user configuration disabled. Neither check starts Chrome.
+The controller uses a separate ClusterIP Service
 at `https://<browser-resource>.<namespace>.svc:8099`. Resolve that DNS name
 from the controller and restrict ingress to the controller identity using
 the site's network policy. Never add a browser port to the Nexus NodePort.
