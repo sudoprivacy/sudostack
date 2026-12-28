@@ -143,14 +143,55 @@ Lifecycle regressions use signed owner credentials with the SDK's production val
 
 ## Browser placement and ownership
 
-The unit of scheduling is one verified owner allocation. Multiple SudoCode
-Agents share its cohost. Set the trusted placement fragment produced by
-[owner_browser.py](../../tools/deploy/owner_browser.py) on UserPodOptions before
-creating the service. The site supplies the installed runsc RuntimeClass,
-a retained StorageClass with delayed binding, a pinned browser image and
-the issuer's ConfigMap name. The browser runs as a second application
-container in the same Pod. The Nexus Service still publishes only port 8443.
-Chrome and Xvfb start on demand. A worker restart drops all live leases.
+Enterprise selects the Agent and its native Session. ACP carries the
+conversation and approvals. Dotted lines show the controller's private
+connection to the same browser the Agent operates locally.
+
+```mermaid
+flowchart TB
+  accTitle: Agent and browser placement in the cloud and on a Mac mini
+  accDescr: A cloud runtime and its browser sidecar share one gVisor Pod. A Mac mini runs both as native processes. Business accounts keep their own browsers.
+  UI["Enterprise UI<br/>Chat, approvals, browser"]
+  API["Enterprise Go backend<br/>Agents and Sessions"]
+  UI <--> API
+
+  subgraph POD["Cloud · one gVisor Pod"]
+    CO["<b>Runtime container</b><br/>nexusd-cohost<br/>SudoCode Agents A and B"]
+    SIDE["<b>Browser sidecar</b><br/>ai-dev-browser<br/>On-demand Chrome + Xvfb"]
+    CO -->|Loopback MCP| SIDE
+  end
+
+  subgraph MAC["Mac mini"]
+    HOST["<b>launchd → nexusd-cluster</b><br/>scode acp managed<br/>sg-mini-04-ops"]
+    LOCAL["<b>Native browser service</b><br/>ai-dev-browser<br/>On-demand Chrome"]
+    HOST -->|Loopback MCP| LOCAL
+    LOCAL --- DISK[("Ops Agent profile")]
+    HOST -->|Per-action approval| OPS["Ops service"]
+    OPS --> ACCOUNT["sudoapi Cloud Browser<br/>Account profile<br/>Fixed egress"]
+  end
+
+  API <-->|ACP| CO
+  API <-.->|View and control · mTLS| SIDE
+  API <-->|ACP| HOST
+  API <-.->|View and control · mTLS| LOCAL
+
+  CO --- DATA[("Nexus PVC")]
+  SIDE --- PROFILES[("Browser PVC<br/>Agent A profile<br/>Agent B profile")]
+```
+
+SudoCloud and Kubernetes deployments of SudoPrivate share the
+[Pod builder](src/userPodService.ts) and [sidecar isolation tests](test/browserSidecar.test.ts).
+SudoPrivate on macOS uses the Mac mini layout. SudoEdge on Linux uses
+systemd and starts Chrome with Xvfb on demand. In the Mac mini example,
+the ops Agent uses its own browser for administration. The ops service
+can attach to an existing sudoapi usage page with approval for each action.
+
+Each cloud Pod serves one verified owner allocation. Set the trusted
+placement from [owner_browser.py](../../tools/deploy/owner_browser.py)
+on `UserPodOptions` before creating the service. The site supplies the
+installed runsc RuntimeClass, a retained StorageClass with delayed binding,
+a pinned browser image and the issuer's ConfigMap name. The Nexus Service
+publishes only port 8443. A worker restart drops all live leases.
 
 | Authority | Storage and lifetime |
 | --- | --- |
