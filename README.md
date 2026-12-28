@@ -225,6 +225,50 @@ flowchart LR
 
 盒子形态刻意**不含 hydra 与多租户** —— 前者是开发期编排、后者是云侧租户隔离，都不进交付物。离线形态不是第四个产品，是 SudoEdge 这份清单关掉出站协作后的同一份装配。
 
+### Agent 与浏览器的部署架构
+
+一个用户可以有多个运行环境。**每个云端运行环境对应一个 gVisor Pod**。启用浏览器时，主容器运行 `nexusd-cohost`，同一个 Pod 内的 Sidecar 运行 `ai-dev-browser`。一个 cohost 可以承载多个 Agent。Mac mini 由 launchd 管理本机的执行和浏览器进程。
+
+```mermaid
+flowchart TB
+  accTitle: Agent 和浏览器在云端与 Mac mini 上的部署
+  accDescr: 云端的 cohost 与浏览器分属同一 gVisor Pod 内的两个容器。Mac mini 以原生进程运行两者，另通过运维服务访问已授权的业务浏览器。
+  UI["Enterprise UI<br/>对话、审批、浏览器面板"]
+  API["Enterprise Go 后端<br/>Agent 与会话管理"]
+  UI <--> API
+
+  subgraph POD["云端 · 同一个 gVisor Pod"]
+    CO["<b>主容器 · runtime</b><br/>nexusd-cohost<br/>SudoCode Agent A、B"]
+    SIDE["<b>Sidecar 容器</b><br/>ai-dev-browser<br/>按需启动 Chrome + Xvfb"]
+    CO -->|本地 MCP| SIDE
+  end
+
+  subgraph MAC["Mac mini"]
+    HOST["<b>launchd → nexusd-cluster</b><br/>scode acp managed<br/>sg-mini-04-ops"]
+    LOCAL["<b>原生浏览器服务</b><br/>ai-dev-browser<br/>按需启动桌面 Chrome"]
+    HOST -->|本地 MCP| LOCAL
+    LOCAL --- DISK[("运维 Agent 的 Profile")]
+    HOST -->|逐次批准| OPS["运维服务"]
+    OPS --> ACCOUNT["sudoapi Cloud Browser<br/>业务账号 Profile<br/>固定出口"]
+  end
+
+  API <-->|ACP| CO
+  API <-.->|画面与接管 · mTLS| SIDE
+  API <-->|ACP| HOST
+  API <-.->|画面与接管 · mTLS| LOCAL
+
+  CO --- DATA[("Nexus 持久卷")]
+  SIDE --- PROFILES[("浏览器持久卷<br/>Agent A 的 Profile<br/>Agent B 的 Profile")]
+```
+
+- **对话与画面**　Enterprise 后端通过 ACP 处理对话和审批。Agent 在本地调用浏览器。图中虚线是后端连接同一浏览器、显示画面和交接输入权的通道。云端为每个环境提供独立的集群内 Service。
+- **登录态与操作权**　启用持久登录后，浏览器按租户、持有人、环境和 Agent 选择 Profile。云端只有 Sidecar 挂载浏览器卷。每个 Profile 同一时间只允许一个 Session 持有操作权。人工接管时，执行端暂停 Agent 输入和切换标签页。面板断线后仍保持暂停，直到用户明确交还、Agent 重新读取页面。
+- **运维与业务账号**　`sg-mini-04-ops` 用自己的浏览器访问管理后台。处理业务账号时，运维服务经授权连接 sudoapi 已打开的 Cloud Browser，沿用原 Profile、固定出口和撤权机制。当前只支持已打开的官方用量页，检查、输入和交还均需逐次批准。
+
+SudoCloud 和 Kubernetes 版 SudoPrivate 共用 Pod 模板。macOS 版 SudoPrivate 沿用 Mac mini 布局。Linux 版 SudoEdge 由 systemd 管理本机浏览器，按需启动 Chrome 与 Xvfb。
+
+参见 [Pod 装配](packages/user-runtime/src/userPodService.ts)、[卷与进程隔离测试](packages/user-runtime/test/browserSidecar.test.ts)、[浏览器部署与存储契约](packages/user-runtime/README.md#browser-placement-and-ownership)。
+
 ## 架构 SSOT
 
 - **产品架构说明书（订正版）** — `docs/ARCHITECTURE.md`（remote-url 至 ShareOne）：产品分层、六契约、AgentSpec 语义。
