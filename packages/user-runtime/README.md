@@ -264,7 +264,16 @@ only verifies the observed Pod when the controller checks it.
 
 For a native target the same staging command emits an auditable launchd
 LaunchAgent for the browser user's Aqua session on macOS, or a systemd unit
-for Linux. Install the adapter under the selected root, create its venv with
+for Linux. Set `--account` to the browser service user and `--engine-account`
+to the OS user of the installed Agent service. Check the latter against
+the actual service definition on that host. On startup the worker resolves
+both names on the target and requires distinct non-root UIDs. Its effective
+UID must match the browser user, including in an Aqua session. A mismatch
+stops startup before any credentials or profiles are opened. Upgrade the
+service definition and adapter together. A release with no account binding
+cannot be used for a native installation.
+
+Install the adapter under the selected root, create its venv with
 the pinned ai-dev-browser revision and remote dependencies, and install
 Chrome (plus Xvfb on Linux). Reserve profiles and run for the private
 browser identity with mode 0700. Provision credentials/host-token and

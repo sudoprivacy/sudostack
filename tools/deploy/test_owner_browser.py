@@ -42,15 +42,21 @@ class OwnerBrowserTest(unittest.TestCase):
                     self.assertEqual(command[-2], "b" * 40)
                     return "160000 commit " + "a" * 40 + "\tai-dev-browser\n"
                 self.assertTrue(command[-1].startswith("b" * 40 + ":deploy/ai-dev-browser/"))
-                return ("--credential-directory " + command[-1]).encode()
+                return ("--credential-directory --native-accounts " + command[-1]).encode()
 
             for target in ["macos", "linux"]:
                 args = argparse.Namespace(site=root / "site", output=root / target, enterprise=root,
                                           revision="b" * 40, image=None, crl_config_map=None, storage=None,
                                           runtime=None, target=target, root="/opt/owner-browser",
-                                          account="browser", port=None, controller_ip=None)
+                                          account="browser", engine_account="engine", port=None, controller_ip=None)
+                with patch("subprocess.check_output", return_value=b"--credential-directory"):
+                    with self.assertRaisesRegex(ValueError, "native identity"):
+                        browser.stage(args)
+                self.assertFalse(args.output.exists())
                 with patch("subprocess.check_output", side_effect=pinned):
                     browser.stage(args)
+                native = json.loads((args.output / "native.json").read_text())
+                self.assertEqual((native["account"], native["engineAccount"]), ("browser", "engine"))
                 files = json.loads((args.output / "release.json").read_bytes())["sha256"]
                 name = "adapter/engine_browser.py"
                 self.assertEqual(files[name], hashlib.sha256((args.output / name).read_bytes()).hexdigest())
@@ -58,28 +64,36 @@ class OwnerBrowserTest(unittest.TestCase):
 
     def test_native_services_have_private_credentials_and_no_public_listener(self):
         root = "/opt/owner-browser"
-        _, data = browser.native_service("macos", root, "browser", 8098)
+        _, data = browser.native_service("macos", root, "browser", 8098, engine_account="engine")
         launch = plistlib.loads(data)
         self.assertEqual(launch["LimitLoadToSessionType"], "Aqua")
         self.assertNotIn("EnvironmentVariables", launch)
         args = launch["ProgramArguments"]
         self.assertIn("native", args)
+        pos = args.index("--native-accounts")
+        self.assertEqual(args[pos+1:pos+3], ["browser", "engine"])
         self.assertIn("--temporary-sessions", args)
         self.assertIn("127.0.0.1", args)
         self.assertIn(root + "/credentials", args)
-        _, data = browser.native_service("linux", root, "browser", 8098)
+        _, data = browser.native_service("linux", root, "browser", 8098, engine_account="engine")
         for setting in (b"--display x11", b"LoadCredential=host-token:", b"LoadCredential=ai-token:",
-                        b"User=browser", b"--host 127.0.0.1", b"PrivateTmp=yes", b"ProtectSystem=strict"):
+                        b"User=browser", b"--native-accounts browser engine", b"--host 127.0.0.1", b"PrivateTmp=yes", b"ProtectSystem=strict"):
             self.assertIn(setting, data)
         for path, user in [("/", "root"), ("rel", "svc"), ("/with%u", "svc"), ("/a/../b", "svc"),
                            ("/a\nExecStart=other", "svc"), (root, "bad name")]:
             with self.assertRaises(ValueError):
-                browser.native_service("linux", path, user, 8098)
+                browser.native_service("linux", path, user, 8098, engine_account="engine")
+
+    def test_native_services_reject_missing_root_or_shared_engine_accounts(self):
+        for target in ("macos", "linux"):
+            for engine in (None, "", "root", "browser", "not valid", "-bad", "bad\nname"):
+                with self.subTest(target=target, engine=engine), self.assertRaises(ValueError):
+                    browser.native_service(target, "/opt/adb", "browser", 8098, engine_account=engine)
 
     def test_controller_requires_a_separate_private_address(self):
         for target in ("linux", "macos"):
             def service(ip=None, port=8098):
-                return browser.native_service(target, "/opt/adb", "browser", port, controller_ip=ip)[1]
+                return browser.native_service(target, "/opt/adb", "browser", port, engine_account="engine", controller_ip=ip)[1]
 
             self.assertNotIn(b"--controller", service())
             result = service("100.65.21.1")
@@ -99,10 +113,14 @@ class OwnerBrowserTest(unittest.TestCase):
             (root / "runtime").write_text(json.dumps(self.runtime))
             args = argparse.Namespace(site=root / "site", output=root / "candidate", enterprise=root, revision="b" * 40,
                                       image=self.image, crl_config_map="issuer", storage=root / "storage",
-                                      runtime=root / "runtime", target="macos", root=None, account=None, port=None, controller_ip=None)
+                                      runtime=root / "runtime", target="macos", root=None, account=None, engine_account=None, port=None, controller_ip=None)
             with self.assertRaisesRegex(ValueError, "not enabled"):
                 browser.stage(args)
             args.target = "kubernetes"
+            args.engine_account = "engine"
+            with self.assertRaisesRegex(ValueError, "for Kubernetes"):
+                browser.stage(args)
+            args.engine_account = None
             with patch("subprocess.check_output", return_value=b"old worker"):
                 with self.assertRaisesRegex(ValueError, "private Pod controller"):
                     browser.stage(args)

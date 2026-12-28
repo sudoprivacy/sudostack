@@ -35,9 +35,12 @@ def placement(runtime, storage, image, revocation):
     }
 
 
-def native_service(target, root, account, port, *, controller_ip=None):
-    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", account) or account == "root":
-        raise ValueError("Use the non-root browser identity")
+def native_service(target, root, account, port, *, engine_account, controller_ip=None):
+    if account == engine_account or any(
+        not user or user == "root" or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user)
+        for user in (account, engine_account)
+    ):
+        raise ValueError("Use distinct non-root browser and engine accounts")
     if (len(Path(root).parts) < 3 or not re.fullmatch(r"/[a-zA-Z0-9_./-]+", root) or ".." in Path(root).parts
             or str(Path(root)) != root or root.startswith("//")):
         raise ValueError("Use an absolute, dedicated installation path")
@@ -46,7 +49,7 @@ def native_service(target, root, account, port, *, controller_ip=None):
     label = "com.sudoprivacy.owner-browser"
     command = [root + "/venv/bin/python3", "-E", "-s", root + "/adapter/container_serve.py",
                "--host", "127.0.0.1", "--port", str(port),
-               "--managed-profiles", root + "/profiles"]
+               "--managed-profiles", root + "/profiles", "--native-accounts", account, engine_account]
     if controller_ip is not None:
         address = ipaddress.ip_address(controller_ip)
         private = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
@@ -111,7 +114,7 @@ def stage(args):
     files = {}
     if args.target == "kubernetes":
         if (not all([args.runtime, args.storage, args.image, args.crl_config_map]) or args.root or args.account
-                or args.port or args.controller_ip is not None):
+                or args.engine_account is not None or args.port is not None or args.controller_ip is not None):
             raise ValueError("Provide only runtime, storage, image and issuer ConfigMap for Kubernetes")
         if b"AI_DEV_BROWSER_CONTROLLER_POD_IP" not in source("container_serve.py"):
             raise ValueError("Enterprise worker lacks the private Pod controller listener")
@@ -122,22 +125,24 @@ def stage(args):
         if json.loads(files["browser.json"]).get("defaultAction") != "SCMP_ACT_ERRNO":
             raise ValueError("Unexpected Chrome seccomp default")
     else:
-        if not args.root or not args.account or any([args.runtime, args.storage, args.image, args.crl_config_map]):
-            raise ValueError("Provide only root, account and optional local port for native placement")
+        if not args.root or any([args.runtime, args.storage, args.image, args.crl_config_map]):
+            raise ValueError("Native placement needs an install root and no Kubernetes options")
         name, content = native_service(args.target, args.root, args.account, 8098 if args.port is None else args.port,
-                                       controller_ip=args.controller_ip)
+                                       engine_account=args.engine_account, controller_ip=args.controller_ip)
         files[name] = content
         for script in ("container_serve.py", "hosted_worker.py", "multi_session.py", "engine_browser.py"):
             files["adapter/" + script] = source(script)
-        if b"--credential-directory" not in files["adapter/container_serve.py"]:
-            raise ValueError("Enterprise version lacks native credential delivery")
+        worker = files["adapter/container_serve.py"]
+        if b"--credential-directory" not in worker or b"--native-accounts" not in worker:
+            raise ValueError("Enterprise worker lacks native identity and credential checks")
         if args.controller_ip is not None and b"--controller-tls-directory" not in files["adapter/container_serve.py"]:
             raise ValueError("Enterprise version lacks private controller TLS")
         link = subprocess.check_output(["git", "-C", str(args.enterprise), "ls-tree",
                                         args.revision, "ai-dev-browser"], text=True)
         if not re.fullmatch(r"160000 commit [0-9a-f]{40}\tai-dev-browser\n?", link):
             raise ValueError("Missing pinned ai-dev-browser source")
-        files["native.json"] = encoded({"account": args.account, "root": args.root,
+        files["native.json"] = encoded({"account": args.account, "engineAccount": args.engine_account,
+                                        "root": args.root,
                                         "aiDevBrowser": link.split()[2]})
     files["release.json"] = encoded({"enterprise": args.revision, "placement": args.target,
                                      "sha256": {path: hashlib.sha256(data).hexdigest()
@@ -160,7 +165,8 @@ def main():
     parser.add_argument("--storage", type=Path)
     parser.add_argument("--image")
     parser.add_argument("--crl-config-map")
-    parser.add_argument("--account")
+    parser.add_argument("--account", help="Native browser service account")
+    parser.add_argument("--engine-account", help="Account running the native Agent engine")
     parser.add_argument("--root")
     parser.add_argument("--port", type=int)
     parser.add_argument("--controller-ip", help="Native only. Opt into a private management listener on TCP 8099")
