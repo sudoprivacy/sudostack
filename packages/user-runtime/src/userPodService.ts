@@ -7,7 +7,7 @@ import { createEgressPolicy, parseEgressPolicy, POLICY_FILENAME, POLICY_ENVIRONM
 import { NexusZoneApiClient, userRuntimeServerName, createUserRuntimeCredentialBundle, type SessionCredential, type NexusVfsTlsConfig } from '@nexus-ai-fs/vfs-client'
 import { buildKubectlBaseArgs, kubectlApply, readK8sResource, listK8sResources, deleteK8sResource, observeK8sRuntime, refreshK8sPodProjection, type K8sResource } from './k8sResources.js'
 import { parseCohostBuild, RuntimeReleaseSchema, type RuntimeRelease } from './runtimeRelease.js'
-import { renewRuntimeSecretData } from './runtimeSecret.js'
+import { projectedRuntimeCredential, renewRuntimeSecretData } from './runtimeSecret.js'
 import { PRIMARY_RUNTIME_ALLOCATION as PRIMARY_ALLOCATION, runtimeAllocationId as allocationName } from './agentRuntimeHomes.js'
 export interface UserRuntimeConnectionConfig {
   endpoint: string
@@ -162,6 +162,15 @@ function userRuntimeCredentialData(ownerId: string, credential: SessionCredentia
   const bundle = createUserRuntimeCredentialBundle(ownerId, credential)
   return { [bundle.manifestName]: bundle.manifest.toString('utf8'),
     ...Object.fromEntries(Object.entries(bundle.files).map(([name, bytes]) => [name, bytes.toString('utf8')])) }
+}
+
+// A running cohost pins its signed subject. Only a new Pod may start with
+// a new identity. Never turn a refused renewal into a fresh grant.
+async function runtimeIdentity(issuer: NexusZoneApiClient, ownerId: string, podUid?: string, secret?: K8sResource) {
+  const options = { validitySecs: CREDENTIAL_VALIDITY_SECS }
+  return podUid
+    ? issuer.renewSessionAgent(projectedRuntimeCredential(ownerId, secret?.data), options)
+    : issuer.mintUserRuntime(ownerId, options)
 }
 
 /** Compose one owner allocation with its own native cohost and durable Nexus volume. */
@@ -445,9 +454,8 @@ export class UserPodService {
       if (pending) await pending
       const pod = await this.readAllocationResource('pod', name)
       if (pod && (pod.metadata.annotations?.[OWNER_ANNOTATION] !== ownerId || !pod.metadata.uid)) throw new Error('User Pod belongs to another owner or lacks an identity')
-      // A restarted controller may discover an older image whose short-lived
-      // server identity has expired. Restore authenticated access to that same
-      // Pod before checking whether its agents can safely drain.
+      // The server may still present an older leaf. Renew the current signed
+      // projection before attempting an authenticated drain of the same Pod.
       let previous: UserRuntimeConnectionConfig | undefined
       if (pod) {
         const connection = await this.runtimeConnection(ownerId)
@@ -598,7 +606,7 @@ export class UserPodService {
     await this.assertUpgradePod(ownerId, pod)
     const issuer = NexusZoneApiClient.withMtls(this.options.issuer.endpoint, this.options.issuer.tls)
     try {
-      const credential = await issuer.mintUserRuntime(ownerId, { validitySecs: CREDENTIAL_VALIDITY_SECS })
+      const credential = await runtimeIdentity(issuer, ownerId, pod.metadata.uid, secret)
       await this.assertUpgradePod(ownerId, pod)
       // Keep projected model configuration and use the observed Secret version
       // so a concurrent replacement cannot receive another Pod's update.
@@ -851,7 +859,7 @@ export class UserPodService {
         const next = typeof replacement === 'function' ? replacement(configuration) : replacement ?? configuration
         const issuer = NexusZoneApiClient.withMtls(this.options.issuer.endpoint, this.options.issuer.tls)
         try {
-          const credential = await issuer.mintUserRuntime(ownerId, { validitySecs: CREDENTIAL_VALIDITY_SECS })
+          const credential = await runtimeIdentity(issuer, ownerId, projectionPodUid, observed)
           const values = { ...next, ...userRuntimeCredentialData(ownerId, credential) }
           if (observed) await this.updateCredentialSecret(ownerId, observed, values, credential.caPem, projectionPodUid)
           else await this.resources.write({ ...manifests.secret, stringData: values }, 'create')

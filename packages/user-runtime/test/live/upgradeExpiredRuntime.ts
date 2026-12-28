@@ -6,6 +6,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { NexusVfsClient, NexusZoneApiClient, userRuntimeServerName } from '@nexus-ai-fs/vfs-client'
+import { projectedRuntimeCredential } from '../../src/runtimeSecret.js'
 import { UserPodService, userPodName, type UserPodOptions, type UserRuntimeConnectionConfig } from '../../src/userPodService.js'
 import { buildKubectlBaseArgs, readK8sResource, deleteK8sResource } from '../../src/k8sResources.js'
 
@@ -14,7 +15,7 @@ const settings = JSON.parse(await readFile(process.argv[2]!, 'utf8')) as { optio
 const owner = `pc3-runtime-credential-live-${randomUUID()}`
 const options = settings.options
 const base = buildKubectlBaseArgs(options.namespace, options.kubeconfig)
-const name = userPodName(owner)
+const name = userPodName(owner, options.allocationId)
 const issuer = NexusZoneApiClient.withMtls(options.issuer.endpoint, options.issuer.tls)
 const evidence: Record<string, unknown> = { owner, resourceName: name, startedAt: new Date().toISOString(), passed: false }
 const publish = () => writeFile(settings.output, JSON.stringify(evidence, null, 2), { mode: 0o600 })
@@ -48,41 +49,72 @@ try {
   const initialPod = (await readK8sResource(base, 'pod', name))!
   const initialVolume = (await readK8sResource(base, 'pvc', name))!
   const initialSecret = (await readK8sResource(base, 'secret', name))!
-  const manifest = JSON.parse(Buffer.from(initialSecret.data!['credential.json']!, 'base64').toString()) as { cert: string }
-  const certificate = new X509Certificate(Buffer.from(initialSecret.data![manifest.cert]!, 'base64'))
+  const initial = projectedRuntimeCredential(owner, initialSecret.data)
+  const certificate = new X509Certificate(initial.certPem)
   const nonce = randomUUID()
   const client = await runtimeClient(connection)
   try {
     await client.write('/credential-live-nonce.txt', Buffer.from(nonce), '')
     assert.equal((await client.read('/credential-live-nonce.txt', '')).toString(), nonce)
   } finally { client.close() }
-  await first.close()
   evidence.oldCertificateExpiresAt = certificate.validTo
   evidence.originalPodUid = initialPod.metadata.uid
   evidence.originalVolumeUid = initialVolume.metadata.uid
   await publish()
   await delay(Math.max(0, Date.parse(certificate.validTo) + 3000 - Date.now()))
+  const readNonce = async (config: UserRuntimeConnectionConfig) => {
+    const reader = await runtimeClient(config)
+    try { assert.equal((await reader.read('/credential-live-nonce.txt', '')).toString(), nonce) }
+    finally { reader.close() }
+  }
+  await readNonce(connection)
+  await first.close()
+  const activeSecret = (await readK8sResource(base, 'secret', name))!
+  const rotated = projectedRuntimeCredential(owner, activeSecret.data)
+  assert.equal(rotated.subjectId, initial.subjectId)
+  assert(!rotated.certPem.equals(initial.certPem))
+  assert.equal((await readK8sResource(base, 'pod', name))!.metadata.uid, initialPod.metadata.uid)
+  evidence.liveRotationPreservedPodAndSubject = true
+  await publish()
+
+  // With the fixture controller stopped, let the last selected leaf expire too.
+  const expiresAt = Date.parse(new X509Certificate(rotated.certPem).validTo)
+  await delay(Math.max(0, expiresAt + 3000 - Date.now()))
   const probe = await runtimeClient(connection)
   try { await assert.rejects(probe.stat('/', ''), /DEADLINE_EXCEEDED|UNAVAILABLE|expired/) }
   finally { probe.close() }
   evidence.expiredServerRejectedFreshClient = true
-  await publish()
   upgraded = new UserPodService(options, undefined, ready)
+  await assert.rejects(upgraded.resolve(owner), /valid projected identity/)
+  await assert.rejects(upgraded.upgrade(owner, async () => assert.fail('unexpected drain')), /valid projected identity/)
+  const unchanged = (await readK8sResource(base, 'secret', name))!
+  assert.equal(unchanged.metadata.uid, activeSecret.metadata.uid)
+  assert.equal(unchanged.metadata.resourceVersion, activeSecret.metadata.resourceVersion)
+  assert.equal((await readK8sResource(base, 'pod', name))!.metadata.uid, initialPod.metadata.uid)
+  evidence.expiredProjectionPreservedPodAndSecret = true
+  await publish()
+
+  // This unique fixture has no other clients or running work. Explicit retirement
+  // is the only step here that permits a new Pod to get a new subject.
+  assert.equal(await upgraded.retire(owner), true)
+  await readNonce(await upgraded.resolve(owner))
+  const recovered = (await readK8sResource(base, 'pod', name))!
+  assert.notEqual(recovered.metadata.uid, initialPod.metadata.uid)
+  assert.equal((await readK8sResource(base, 'pvc', name))!.metadata.uid, initialVolume.metadata.uid)
+  const restored = projectedRuntimeCredential(owner, (await readK8sResource(base, 'secret', name))!.data)
+  assert.notEqual(restored.subjectId, rotated.subjectId)
+  evidence.explicitRecoveryRetainedBytes = true
   let drained = false
   const replacement = await upgraded.upgrade(owner, async previous => {
     assert(previous)
-    assert.equal((await readK8sResource(base, 'pod', name))!.metadata.uid, initialPod.metadata.uid)
-    const original = await runtimeClient(previous)
-    try { assert.equal((await original.read('/credential-live-nonce.txt', '')).toString(), nonce) }
-    finally { original.close() }
+    assert.equal((await readK8sResource(base, 'pod', name))!.metadata.uid, recovered.metadata.uid)
+    await readNonce(previous)
     drained = true
   })
   assert(drained)
-  assert.notEqual((await readK8sResource(base, 'pod', name))!.metadata.uid, initialPod.metadata.uid)
+  assert.notEqual((await readK8sResource(base, 'pod', name))!.metadata.uid, recovered.metadata.uid)
   assert.equal((await readK8sResource(base, 'pvc', name))!.metadata.uid, initialVolume.metadata.uid)
-  const after = await runtimeClient(replacement)
-  try { assert.equal((await after.read('/credential-live-nonce.txt', '')).toString(), nonce) }
-  finally { after.close() }
+  await readNonce(replacement)
   evidence.passed = true
   evidence.retainedVolumeAndBytes = true
   evidence.completedAt = new Date().toISOString()

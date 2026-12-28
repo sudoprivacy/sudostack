@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomUUID } from 'node:crypto'
+import { generateKeyPairSync, randomUUID, X509Certificate } from 'node:crypto'
 import forge from 'node-forge'
 import { userRuntimeServerName, type SessionCredential } from '@nexus-ai-fs/vfs-client'
 
@@ -23,8 +23,8 @@ authority.setExtensions([{ name: 'basicConstraints', cA: true }, { name: 'keyUsa
 authority.sign(authorityKeys.privateKey, forge.md.sha256.create())
 
 /** Real signed owner capabilities keep the SDK's production validation active in lifecycle tests. */
-export function runtimeCredential(ownerId: string, isExpired = false, dnsName = userRuntimeServerName(ownerId)): SessionCredential {
-  const subjectId = `session-${randomUUID()}`
+export function runtimeCredential(ownerId: string, isExpired = false, dnsName = userRuntimeServerName(ownerId),
+  subjectId: string = `session-${randomUUID()}`): SessionCredential {
   const certificate = forge.pki.createCertificate()
   certificate.publicKey = leafKeys.publicKey
   certificate.serialNumber = randomUUID().replaceAll('-', '')
@@ -46,4 +46,21 @@ export function runtimeCredential(ownerId: string, isExpired = false, dnsName = 
   return { subjectId, caPem: Buffer.from(forge.pki.certificateToPem(authority)),
     certPem: Buffer.from(forge.pki.certificateToPem(certificate)),
     keyPem: Buffer.from(forge.pki.privateKeyToPem(leafKeys.privateKey)) }
+}
+
+/** The real issuer assigns a new subject only on mint. */
+export function runtimeIssuer(onIssue?: (owner: string) => void | Promise<void>) {
+  return {
+    async mintUserRuntime(owner: string) {
+      await onIssue?.(owner)
+      return runtimeCredential(owner)
+    },
+    async renewSessionAgent(previous: SessionCredential) {
+      const owner = new X509Certificate(previous.certPem).subjectAltName?.split('URI:nexus://owner/')[1]
+      if (!owner) throw new Error('Missing fixture owner')
+      await onIssue?.(owner)
+      return runtimeCredential(owner, false, undefined, previous.subjectId)
+    },
+    close() {},
+  }
 }

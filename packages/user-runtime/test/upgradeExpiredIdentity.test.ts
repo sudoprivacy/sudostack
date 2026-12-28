@@ -21,7 +21,8 @@ const definitions = protoLoader.loadSync(join(protoRoot, 'nexus/raft/transport.p
 
 for (const operation of ['resolve', 'find', 'upgrade'] as const) {
   void test(`a restarted controller projects renewed credentials before ${operation} over real mTLS`, { timeout: 30_000 }, async t => {
-    const expired = runtimeCredential(owner, true)
+    let projected = runtimeCredential(owner)
+    const expired = runtimeCredential(owner, true, undefined, projected.subjectId)
     const controller = runtimeCredential('controller')
     const authority = runtimeCredential('issuer')
     const configuration = { 'sudocode.json': '{"model":"owner-model"}',
@@ -50,15 +51,27 @@ for (const operation of ['resolve', 'find', 'upgrade'] as const) {
     const issuer = new grpc.Server()
     t.after(() => issuer.forceShutdown())
     let issued = 0
+    let bootstrapped = false
     issuer.addService(definitions['nexus.raft.ZoneApiService'] as grpc.ServiceDefinition, {
       MintUserRuntime(call: grpc.ServerUnaryCall<{ owner_id: string; validity_secs: string }, unknown>, callback: grpc.sendUnaryData<unknown>) {
         assert.equal(call.getAuthContext().sslPeerCertificate?.subject.CN, controller.subjectId)
         assert.equal(call.request.owner_id, owner)
         assert.equal(call.request.validity_secs, '300')
-        const credential = runtimeCredential(owner)
+        assert(!bootstrapped, 'live Pod recovery cannot replace the signed subject')
+        bootstrapped = true
+        callback(null, { success: true, subject_id: projected.subjectId, ca_pem: projected.caPem,
+          agent_cert_pem: projected.certPem, agent_key_pem: projected.keyPem })
+      },
+      RenewSessionAgent(call: grpc.ServerUnaryCall<{ agent_cert_pem: Buffer; validity_secs: string; proof: Buffer }, unknown>,
+        callback: grpc.sendUnaryData<unknown>) {
+        assert.equal(call.getAuthContext().sslPeerCertificate?.subject.CN, controller.subjectId)
+        assert.equal(call.request.validity_secs, '300')
+        assert(call.request.agent_cert_pem.equals(projected.certPem))
+        assert(call.request.proof.length > 0)
+        projected = runtimeCredential(owner, false, undefined, projected.subjectId)
         issued++
-        callback(null, { success: true, subject_id: credential.subjectId, ca_pem: credential.caPem,
-          agent_cert_pem: credential.certPem, agent_key_pem: credential.keyPem })
+        callback(null, { success: true, subject_id: projected.subjectId, ca_pem: projected.caPem,
+          agent_cert_pem: projected.certPem, agent_key_pem: projected.keyPem })
       },
     })
     const issuerPort = await new Promise<number>((resolve, reject) => issuer.bindAsync('127.0.0.1:0',
@@ -68,7 +81,7 @@ for (const operation of ['resolve', 'find', 'upgrade'] as const) {
       nodeHost: '127.0.0.1', namespace: 'fixture', storageClass: 'retained',
       issuer: { endpoint: `https://127.0.0.1:${issuerPort}`,
         tls: { ca: controller.caPem, cert: controller.certPem, key: controller.keyPem, serverName: userRuntimeServerName('issuer') } } }
-    const bundle = createUserRuntimeCredentialBundle(owner, runtimeCredential(owner))
+    const bundle = createUserRuntimeCredentialBundle(owner, projected)
     const kube = userPodPlatform()
     const bootstrap = new UserPodService({ ...options, image: 'runtime:old' }, kube.resources, async () => {})
     try { await bootstrap.resolve(owner, configuration) } finally { await bootstrap.close() }
@@ -104,6 +117,7 @@ for (const operation of ['resolve', 'find', 'upgrade'] as const) {
         assert.equal(ownerId, owner)
         const data = objects.get('secret')!.data!
         const selection = JSON.parse(Buffer.from(data[bundle.manifestName]!, 'base64').toString()) as { cert: string; key: string }
+        assert.equal(Buffer.from(data[selection.cert]!, 'base64').toString(), projected.certPem.toString())
         runtime.setSecureContext({ ca: controller.caPem, cert: Buffer.from(data[selection.cert]!, 'base64'),
           key: Buffer.from(data[selection.key]!, 'base64') })
         mutations.push('projected')

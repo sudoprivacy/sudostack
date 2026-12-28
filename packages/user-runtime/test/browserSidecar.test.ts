@@ -4,7 +4,7 @@ import { test, type TestContext } from 'node:test'
 import { NexusZoneApiClient } from '@nexus-ai-fs/vfs-client'
 import { browserResourceName, browserSidecar, checkPodStorage } from '../src/browserSidecar.js'
 import { UserPodService, userPodName, UserRuntimeUpdateRequiredError, type UserPodOptions } from '../src/userPodService.js'
-import { runtimeCredential } from './runtimeCredential.js'
+import { runtimeCredential, runtimeIssuer } from './runtimeCredential.js'
 import { userPodPlatform } from './userPodPlatform.js'
 
 const image = (hex: string) => 'registry.example/runtime/ai-dev-browser-worker@sha256:' + hex.repeat(64)
@@ -15,7 +15,7 @@ const options: UserPodOptions = {
 }
 function setup(t: TestContext) {
   const kube = userPodPlatform(true)
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async (id: string) => runtimeCredential(id), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   function controller(config: UserPodOptions = options) {
     const service = new UserPodService(config, kube.resources, async () => {})
     t.after(() => service.close())

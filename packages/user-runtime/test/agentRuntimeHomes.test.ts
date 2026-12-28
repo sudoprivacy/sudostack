@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import { NexusZoneApiClient } from '@nexus-ai-fs/vfs-client'
 import { AgentRuntimeHomes, runtimeAllocationId, type AgentRuntimeHome, type AgentRuntimeHomeStore } from '../src/agentRuntimeHomes.js'
 import { UserPodService, userPodName } from '../src/userPodService.js'
-import { runtimeCredential } from './runtimeCredential.js'
+import { runtimeIssuer } from './runtimeCredential.js'
 import { userPodPlatform } from './userPodPlatform.js'
 
 /** A real durable store, independent of the process-local controller and Kubernetes fixture. */
@@ -71,9 +71,7 @@ void test('Agent homes survive controller restart and capacity changes, and rout
   assert.deepEqual(await restarted.allocations('alice'), ['primary', thirdAgent.allocationId])
 
   const kube = userPodPlatform(true)
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({
-    mintUserRuntime: async (owner: string) => runtimeCredential(owner), close() {},
-  }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const runtime = new UserPodService({ image: 'runtime:verified', nodeHost: 'compute.internal',
     namespace: 'private-runtimes', storageClass: 'retained-local',
     issuer: { endpoint: 'https://issuer', tls: { ca: '/ca', cert: '/cert', key: '/key' } },
