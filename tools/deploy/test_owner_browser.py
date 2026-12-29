@@ -84,6 +84,15 @@ class OwnerBrowserTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 browser.native_service("linux", path, user, 8098, engine_account="engine")
 
+    def test_linux_worker_has_a_finite_task_budget_for_concurrent_chrome_sessions(self):
+        for controller in (None, "100.65.21.1"):
+            with self.subTest(controller=controller):
+                _, data = browser.native_service("linux", "/opt/owner-browser", "browser", 8098,
+                                                 engine_account="engine", controller_ip=controller)
+                service = data.decode().split("[Service]\n", 1)[1].split("[Install]", 1)[0]
+                self.assertEqual([line for line in service.splitlines() if line.startswith("TasksMax=")],
+                                 ["TasksMax=1024"])
+
     def test_native_services_reject_missing_root_or_shared_engine_accounts(self):
         for target in ("macos", "linux"):
             for engine in (None, "", "root", "browser", "not valid", "-bad", "bad\nname"):

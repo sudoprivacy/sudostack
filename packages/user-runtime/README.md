@@ -303,6 +303,16 @@ stops startup before any credentials or profiles are opened. Upgrade the
 service definition and adapter together. A release with no account binding
 cannot be used for a native installation.
 
+On Linux, the unit sets a finite task limit for the browser service.
+Each Chrome process and thread counts against that limit. Small hosts can
+exhaust the systemd default during the first page load even when the worker
+health check passes. The parent cgroup still limits the service. Before
+admission, open two Agent profiles together, verify frames and change tabs
+during takeover. Check the unit’s `TasksCurrent` and `TasksMax` and compare
+the cgroup v2 `pids.events` max counter before and after. An increase means
+the workload hit a limit. Size the service and parent for the intended
+concurrency. Use a unit drop-in for a site-specific setting.
+
 Install the adapter under the selected root, create its venv with
 the pinned ai-dev-browser revision and remote dependencies, and install
 Chrome (plus Xvfb on Linux). Reserve profiles and run for the private

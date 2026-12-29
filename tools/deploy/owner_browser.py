@@ -76,6 +76,7 @@ After=network.target
 [Service]
 Type=simple
 User={account}
+TasksMax=1024
 UMask=0077
 RuntimeDirectory=sudo-owner-browser
 RuntimeDirectoryMode=0700
