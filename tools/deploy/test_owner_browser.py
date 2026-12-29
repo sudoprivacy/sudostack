@@ -37,11 +37,15 @@ class OwnerBrowserTest(unittest.TestCase):
             root = Path(tmp)
             (root / "site").write_text(json.dumps({"placements": ["macos", "linux"]}))
 
+            manifest = b"container_serve.py\nengine_browser.py\nnew_module.py\n"
+
             def pinned(command, **kwargs):
                 if "ls-tree" in command:
                     self.assertEqual(command[-2], "b" * 40)
                     return "160000 commit " + "a" * 40 + "\tai-dev-browser\n"
                 self.assertTrue(command[-1].startswith("b" * 40 + ":deploy/ai-dev-browser/"))
+                if command[-1].endswith("/runtime-files.txt"):
+                    return manifest
                 return ("--credential-directory --native-accounts " + command[-1]).encode()
 
             for target in ["macos", "linux"]:
@@ -49,7 +53,12 @@ class OwnerBrowserTest(unittest.TestCase):
                                           revision="b" * 40, image=None, crl_config_map=None, storage=None,
                                           runtime=None, target=target, root="/opt/owner-browser",
                                           account="browser", engine_account="engine", port=None, controller_ip=None)
-                with patch("subprocess.check_output", return_value=b"--credential-directory"):
+                for invalid in (b"../other.py", b"test_example.py", b"container_serve.py", b""):
+                    with patch("subprocess.check_output", return_value=manifest + invalid + b"\n"):
+                        with self.assertRaisesRegex(ValueError, "adapter manifest"):
+                            browser.stage(args)
+                    self.assertFalse(args.output.exists())
+                with patch("subprocess.check_output", side_effect=[b"container_serve.py", b"--credential-directory"]):
                     with self.assertRaisesRegex(ValueError, "native identity"):
                         browser.stage(args)
                 self.assertFalse(args.output.exists())
@@ -58,8 +67,9 @@ class OwnerBrowserTest(unittest.TestCase):
                 native = json.loads((args.output / "native.json").read_text())
                 self.assertEqual((native["account"], native["engineAccount"]), ("browser", "engine"))
                 files = json.loads((args.output / "release.json").read_bytes())["sha256"]
-                name = "adapter/engine_browser.py"
-                self.assertEqual(files[name], hashlib.sha256((args.output / name).read_bytes()).hexdigest())
+                for script in manifest.decode().splitlines():
+                    name = "adapter/" + script
+                    self.assertEqual(files[name], hashlib.sha256((args.output / name).read_bytes()).hexdigest())
                 self.assertNotIn("credentials", files)
 
     def test_native_services_have_private_credentials_and_no_public_listener(self):

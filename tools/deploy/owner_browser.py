@@ -131,7 +131,15 @@ def stage(args):
         name, content = native_service(args.target, args.root, args.account, 8098 if args.port is None else args.port,
                                        engine_account=args.engine_account, controller_ip=args.controller_ip)
         files[name] = content
-        for script in ("container_serve.py", "hosted_worker.py", "multi_session.py", "engine_browser.py"):
+        try:
+            modules = source("runtime-files.txt").decode("ascii").splitlines()
+        except (subprocess.CalledProcessError, UnicodeError) as exc:
+            raise ValueError("Pin an Enterprise worker with a native adapter manifest") from exc
+        if ("container_serve.py" not in modules or len(set(modules)) != len(modules)
+                or any(not re.fullmatch(r"[a-z][a-z0-9_]*[.]py", item)
+                       or item.startswith(("test_", "verify_")) for item in modules)):
+            raise ValueError("Invalid native adapter manifest")
+        for script in modules:
             files["adapter/" + script] = source(script)
         worker = files["adapter/container_serve.py"]
         if b"--credential-directory" not in worker or b"--native-accounts" not in worker:

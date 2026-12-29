@@ -313,6 +313,9 @@ the cgroup v2 `pids.events` max counter before and after. An increase means
 the workload hit a limit. Size the service and parent for the intended
 concurrency. Use a unit drop-in for a site-specific setting.
 
+For a new native release, pin an Enterprise revision containing
+`deploy/ai-dev-browser/runtime-files.txt`. Staging reads the adapter list
+and every module from that same revision. The browser image uses that list too.
 Install the adapter under the selected root, create its venv with
 the pinned ai-dev-browser revision and remote dependencies, and install
 Chrome (plus Xvfb on Linux). Reserve profiles and run for the private
