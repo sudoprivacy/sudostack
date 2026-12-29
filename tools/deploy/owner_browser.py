@@ -19,7 +19,29 @@ def checked_name(value):
     return value
 
 
-def placement(runtime, storage, image, revocation):
+def private_address(value):
+    address = ipaddress.ip_address(value)
+    private = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+    if "%" in value or not any(address in ipaddress.ip_network(net) for net in private):
+        raise ValueError("Use a private management address")
+    return address
+
+
+def revocation_source(config_map, endpoint):
+    if (config_map is None) == (endpoint is None):
+        raise ValueError("Choose one signed revocation source")
+    if endpoint is None:
+        return {"revocationConfigMap": checked_name(config_map)}
+    match = re.fullmatch(r"(?:([0-9.]+)|\[([a-fA-F0-9:]+)\]):([1-9][0-9]{0,4})", endpoint)
+    if not match or int(match[3]) > 65535:
+        raise ValueError("Expected a private revocation endpoint")
+    address = private_address(match[1] or match[2])
+    if address.version != (4 if match[1] else 6):
+        raise ValueError("Only IPv6 addresses require brackets")
+    return {"revocationEndpoint": endpoint}
+
+
+def placement(runtime, storage, image, revocation=None, *, endpoint=None):
     if runtime.get("kind") != "RuntimeClass" or runtime.get("handler") != "runsc":
         raise ValueError("Expected a runsc RuntimeClass")
     if (storage.get("kind") != "StorageClass" or storage.get("reclaimPolicy") != "Retain"
@@ -30,7 +52,7 @@ def placement(runtime, storage, image, revocation):
     return {
         "runtimeClassName": checked_name(runtime["metadata"]["name"]),
         "storageClass": checked_name(storage["metadata"]["name"]),
-        "revocationConfigMap": checked_name(revocation),
+        **revocation_source(revocation, endpoint),
         "browser": {"image": image, "controller": True},
     }
 
@@ -51,11 +73,9 @@ def native_service(target, root, account, port, *, engine_account, controller_ip
                "--host", "127.0.0.1", "--port", str(port),
                "--managed-profiles", root + "/profiles", "--native-accounts", account, engine_account]
     if controller_ip is not None:
-        address = ipaddress.ip_address(controller_ip)
-        private = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
-        if ("%" in controller_ip or not any(address in ipaddress.ip_network(net) for net in private)
-                or port == 8099):
-            raise ValueError("Use a private management address and separate controller port")
+        address = private_address(controller_ip)
+        if port == 8099:
+            raise ValueError("Use a separate controller port")
         command += ["--controller-ip", str(address), "--controller-tls-directory", root + "/controller-tls"]
     if target == "macos":
         command += ["--display", "native", "--credential-directory", root + "/credentials",
@@ -114,19 +134,20 @@ def stage(args):
 
     files = {}
     if args.target == "kubernetes":
-        if (not all([args.runtime, args.storage, args.image, args.crl_config_map]) or args.root or args.account
+        if (not all([args.runtime, args.storage, args.image]) or args.root or args.account
                 or args.engine_account is not None or args.port is not None or args.controller_ip is not None):
-            raise ValueError("Provide only runtime, storage, image and issuer ConfigMap for Kubernetes")
+            raise ValueError("Provide only runtime, storage, image and issuer revocation source for Kubernetes")
         if b"AI_DEV_BROWSER_CONTROLLER_POD_IP" not in source("container_serve.py"):
             raise ValueError("Enterprise worker lacks the private Pod controller listener")
         fragment = placement(json.loads(args.runtime.read_text()), json.loads(args.storage.read_text()),
-                             args.image, args.crl_config_map)
+                             args.image, args.crl_config_map, endpoint=args.crl_endpoint)
         files["user-runtime.json"] = encoded(fragment)
         files["browser.json"] = source("seccomp-chrome.json")
         if json.loads(files["browser.json"]).get("defaultAction") != "SCMP_ACT_ERRNO":
             raise ValueError("Unexpected Chrome seccomp default")
     else:
-        if not args.root or any([args.runtime, args.storage, args.image, args.crl_config_map]):
+        if not args.root or any(arg is not None for arg in (args.runtime, args.storage, args.image,
+                                                            args.crl_config_map, args.crl_endpoint)):
             raise ValueError("Native placement needs an install root and no Kubernetes options")
         name, content = native_service(args.target, args.root, args.account, 8098 if args.port is None else args.port,
                                        engine_account=args.engine_account, controller_ip=args.controller_ip)
@@ -173,7 +194,9 @@ def main():
     parser.add_argument("--runtime", type=Path)
     parser.add_argument("--storage", type=Path)
     parser.add_argument("--image")
-    parser.add_argument("--crl-config-map")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--crl-config-map", help="Issuer-maintained ConfigMap containing revocation.pem")
+    source.add_argument("--crl-endpoint", help="Private Nexus enrollment IP:port for native signed CRL refresh")
     parser.add_argument("--account", help="Native browser service account")
     parser.add_argument("--engine-account", help="Account running the native Agent engine")
     parser.add_argument("--root")

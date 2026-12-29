@@ -1,6 +1,7 @@
 import { checkControllerIdentity, checkControllerService, controllerService } from './browserController.js'
 import { BrowserSidecarSchema, browserResourceName, browserSidecar, checkPodStorage, type BrowserSidecar } from './browserSidecar.js'
 import { createHash, randomUUID } from 'node:crypto'
+import { BlockList, isIPv4, isIPv6 } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { createEgressPolicy, parseEgressPolicy, POLICY_FILENAME, POLICY_ENVIRONMENT, type EgressPolicy } from '@sudo/egress-policy'
@@ -65,6 +66,7 @@ export interface UserPodOptions {
   storageClass: string
   storageSize?: string
   revocationConfigMap?: string
+  revocationEndpoint?: string
   browser?: BrowserSidecar
   runtimeClassName?: string
   cpuLimit?: string
@@ -153,6 +155,21 @@ function kubernetesResources(options: UserPodOptions): UserPodResources {
   }
 }
 
+const privateIPv4 = new BlockList()
+privateIPv4.addSubnet('10.0.0.0', 8)
+privateIPv4.addSubnet('172.16.0.0', 12)
+privateIPv4.addSubnet('192.168.0.0', 16)
+privateIPv4.addSubnet('100.64.0.0', 10)
+
+// Enrollment is a separate service. Never derive its address from the mTLS issuer.
+function privateEnrollmentSocket(value: string): boolean {
+  const parts = typeof value === 'string' && /^(?:([0-9.]+)|\[([a-f0-9:]+)\]):([1-9][0-9]{0,4})$/i.exec(value)
+  if (!parts || Number(parts[3]) > 65535) return false
+  const [, v4, v6] = parts
+  return v4 ? isIPv4(v4) && privateIPv4.check(v4)
+    : !!v6 && isIPv6(v6) && /^f[cd][a-f0-9]{2}:/i.test(v6)
+}
+
 /** Stable Kubernetes resource names are placement; signed owner identity controls access. */
 export function userPodName(ownerId: string, allocationId = PRIMARY_ALLOCATION): string {
   userRuntimeServerName(ownerId)
@@ -190,6 +207,7 @@ function userPodManifests(ownerId: string, options: UserPodOptions) {
       '--plugin-dir', '/opt/scode-plugins', '--bind-addr', `0.0.0.0:${RUNTIME_PORT}`,
       'serve-user', '--owner', ownerId, '--credential', '/runtime-identity',
       '--backend-config', '/runtime-config/backend-config.json',
+      ...(options.revocationEndpoint ? ['--crl-endpoint', options.revocationEndpoint] : []),
       ...(options.revocationConfigMap ? ['--crl-file', '/runtime-revocation/revocation.pem'] : [])],
     env: [{ name: 'SCODE_GLOBAL_CONFIG_DIR', value: `${DATA_ROOT}/scode` },
       { name: 'SCODE_CHECK_UPDATES', value: '0' }, { name: 'HOME', value: '/home/agent' },
@@ -284,9 +302,17 @@ export class UserPodService {
     if (options.browser !== undefined) this.options.browser = BrowserSidecarSchema.parse(options.browser)
     if (typeof ready !== 'function') throw new Error('User runtimes require authenticated readiness verification')
     if (options.revocationConfigMap !== undefined) {
-      this.options.revocationConfigMap = z.string().max(253).regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/).parse(options.revocationConfigMap)
+      this.options.revocationConfigMap = z.string().max(253).refine(name =>
+        name.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)),
+      'Invalid revocation ConfigMap name').parse(options.revocationConfigMap)
     }
-    if (options.browser && !options.revocationConfigMap) throw new Error('Browser placement requires the signed runtime revocation list')
+    if (options.revocationEndpoint !== undefined) {
+      if (options.revocationConfigMap !== undefined) throw new Error('Choose a single revocation source')
+      if (!privateEnrollmentSocket(options.revocationEndpoint)) throw new Error('Expected a private revocation endpoint')
+    }
+    if (options.browser && !options.revocationConfigMap && !options.revocationEndpoint) {
+      throw new Error('Browser placement requires the signed runtime revocation list')
+    }
     if (!options.image || !options.storageClass) throw new Error('User Pods require an image and retained storage')
     if (options.egressAnalyzer && options.egressAnalyzerRelay) throw new Error('Choose a dedicated analyzer or a node analyzer relay')
     if (options.egressAnalyzerRelay && (!options.egressAnalyzerRelay.image ||

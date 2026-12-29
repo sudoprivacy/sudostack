@@ -110,7 +110,11 @@ try {
   evidence.originalVolumeUid = initialVolume.metadata.uid
   await checkBrowser('create')
   await publish()
-  await delay(Math.max(0, Date.parse(certificate.validTo) + 3000 - Date.now()))
+  // A projected list may be newer than the initial leaf. Cross both freshness
+  // windows before probing with a new caller on the original Pod.
+  const connectedAt = Date.now()
+  const reconnectAfter = Math.max(Date.parse(certificate.validTo), connectedAt + 300_000)
+  await delay(Math.max(0, reconnectAfter + 3000 - Date.now()))
   const readNonce = async (config: UserRuntimeConnectionConfig) => {
     const reader = await runtimeClient(config)
     try { assert.equal((await reader.read('/credential-live-nonce.txt', '')).toString(), nonce) }
@@ -124,6 +128,11 @@ try {
   assert.equal(rotated.subjectId, initial.subjectId)
   assert(!rotated.certPem.equals(initial.certPem))
   assert.equal((await readK8sResource(base, 'pod', name))!.metadata.uid, initialPod.metadata.uid)
+  assert.equal((await readK8sResource(base, 'pvc', name))!.metadata.uid, initialVolume.metadata.uid)
+  evidence.reconnectAfterMs = Date.now() - connectedAt
+  if (options.revocationEndpoint || options.revocationConfigMap) {
+    evidence.revocationSource = options.revocationEndpoint ? 'enrollment' : 'projection'
+  }
   evidence.liveRotationPreservedPodAndSubject = true
   await publish()
 

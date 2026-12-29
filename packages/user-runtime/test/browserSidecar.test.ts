@@ -31,6 +31,63 @@ function setup(t: TestContext) {
   return { kube, controller, issue }
 }
 
+void test('a private revocation endpoint is exclusive to cohost and changes require a drained upgrade', async t => {
+  const { kube, controller, issue } = setup(t)
+  const endpoint = '100.100.0.5:7801'
+  const direct = { ...options, revocationConfigMap: undefined, revocationEndpoint: endpoint }
+  await issue('alice')
+  const service = controller(direct)
+  await service.resolve('alice')
+  const pod = kube.objects.get('pod:' + userPodName('alice'))!
+  const [runtime, worker] = pod.spec!.containers as Array<{ args: string[] }>
+  assert.deepEqual(runtime!.args.slice(-2), ['--crl-endpoint', endpoint])
+  assert(!JSON.stringify(worker).includes(endpoint))
+  assert(!JSON.stringify(pod.spec).includes('revocation'))
+  const before = await service.inspectStorage('alice')
+  await service.close()
+  for (const replacement of [options, { ...direct, revocationEndpoint: '[fd00::1]:7801' }]) {
+    const next = controller(replacement)
+    await assert.rejects(next.resolve('alice'), UserRuntimeUpdateRequiredError)
+    assert.deepEqual(await next.inspectStorage('alice'), before)
+  }
+})
+
+void test('switching from a projected list to native refresh retains both volumes and removes the mount', async t => {
+  const { kube, controller, issue } = setup(t)
+  await issue('alice')
+  const old = controller()
+  await old.resolve('alice')
+  const before = await old.inspectStorage('alice')
+  await old.close()
+  const endpoint = '10.42.0.5:8101'
+  const next = controller({ ...options, revocationConfigMap: undefined, revocationEndpoint: endpoint })
+  let drains = 0
+  await next.upgrade('alice', async previous => {
+    assert(previous)
+    drains++
+  })
+  assert.equal(drains, 1)
+  const after = await next.inspectStorage('alice')
+  assert.deepEqual(after.browserPvc, before.browserPvc)
+  assert.deepEqual(after.pvc, before.pvc)
+  assert.notEqual(after.pod!.uid, before.pod!.uid)
+  const spec = kube.objects.get('pod:' + userPodName('alice'))!.spec!
+  assert(JSON.stringify(spec).includes(endpoint))
+  assert(!JSON.stringify(spec).includes('revocation'))
+})
+
+void test('rejects ambiguous or unsafe revocation sources before provisioning', t => {
+  const { kube, controller } = setup(t)
+  assert.throws(() => controller({ ...options, revocationEndpoint: '10.0.0.1:7801' }), /revocation/)
+  assert.throws(() => controller({ ...options, revocationConfigMap: 'issuer..crl' }), /revocation/)
+  for (const revocationEndpoint of ['', 'issuer:7801', 'https://10.0.0.1:7801', '127.0.0.1:1', '169.254.169.254:80',
+    '1.1.1.1:443', '100.128.0.1:1', '[::1]:7801', '[::ffff:a00:1]:7801', '[fc::1]:7801', '[fe80::1%en0]:1', '[fc00::1]:0', '10.1.2.3:65536',
+    '[10.1.2.3]:80', '10.1.2.3:01', '10.1.2.3:1\n', '192.168.1.999:1', '172.32.0.1:1']) {
+    assert.throws(() => controller({ ...options, revocationConfigMap: undefined, revocationEndpoint }), /revocation/)
+  }
+  assert.equal(kube.writes.length, 0)
+})
+
 void test('allocation selects both claims and only its worker gets profiles and host authority', async t => {
   const { kube, controller, issue } = setup(t)
   const service = controller()
@@ -242,6 +299,7 @@ void test('a replaced claim blocks both candidate and rollback before either rea
   const service = controller()
   await service.resolve('alice')
   const remove = kube.resources.remove
+  assert(remove)
   kube.resources.remove = async (kind, resource, uid) => {
     await remove(kind, resource, uid)
     if (kind === 'pods') kube.objects.get('pvc:' + name)!.metadata.uid = randomUUID()

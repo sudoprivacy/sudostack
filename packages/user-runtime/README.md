@@ -143,7 +143,8 @@ Lifecycle regressions use signed owner credentials with the SDK's production val
 creates a disposable owner in an isolated Kubernetes namespace. Supply
 `options`, a private evidence `output` path and, if the cohost requires a
 model mount, `initialConfiguration` for the first start. The test reads
-the Nexus marker after live certificate rotation. It then stops renewal,
+the Nexus marker with a fresh caller after both live certificate rotation
+and a full revocation freshness window on the same Pod and volumes. It then stops renewal,
 waits for expiry and checks that authentication and automatic replacement
 fail. It reads the marker again after explicit retirement and recovery,
 and once more after a drained upgrade.
@@ -238,7 +239,7 @@ Each cloud Pod serves one verified owner allocation. Set the trusted
 placement from [owner_browser.py](../../tools/deploy/owner_browser.py)
 on `UserPodOptions` before creating the service. The site supplies the
 installed runsc RuntimeClass, a retained StorageClass with delayed binding,
-a pinned browser image and the issuer's ConfigMap name. The Nexus Service
+a pinned browser image and one signed revocation source. The Nexus Service
 publishes only port 8443. A worker restart drops all live leases.
 
 | Authority | Storage and lifetime |
@@ -254,10 +255,28 @@ named like the browser claim with the same runtime-owner and
 runtime-allocation annotations as the owner Pod. Use independent random
 host-token and ai-token values of at least 32 ASCII characters. Only the
 worker container receives those values. Deliver the matching host-token to
-the Enterprise controller through its private credential store. The issuer refreshes the signed revocation.pem in
-the selected ConfigMap within its freshness window. The cohost reads the
-projected directory. Verify authenticated owner admission and revocation
-before exposing a candidate. Never copy model keys or Nexus identity to Chrome.
+the Enterprise controller through its private credential store.
+
+Choose one revocation source per deployment. Only the cohost consumes it.
+
+- Use `--crl-endpoint "$ENROLLMENT_SOCKET"` (`revocationEndpoint`) when the
+  Pod already has an approved encrypted path to the issuer's enrollment
+  service. Supply its private IPv4 and port or bracketed IPv6 ULA and port.
+  Obtain that address from the issuer operator independently of the mTLS
+  Zone API endpoint. Nexus fetches the signed list through `GetCrl` over h2c.
+  Every container in the Pod shares its network. If the enrollment service
+  cannot be exposed to that boundary, use the file option.
+- Use `--crl-config-map "$ISSUER_CRL"` (`revocationConfigMap`) when a trusted
+  publisher already refreshes the ConfigMap's `revocation.pem`. Allow for
+  kubelet projection delay. A one-time file will expire.
+
+Nexus verifies the signature, freshness and sequence. Missing or stale
+lists block admission. Staging never grants network access or publishes
+lists. Change sources through the normal drained upgrade and retain both
+claims. Before routing traffic, reconnect with a fresh caller after the
+300-second freshness limit and confirm a revoked caller is denied. Verify
+the same Pod and both claim UIDs throughout the reconnect test. Keep model
+keys and Nexus identity out of Chrome.
 
 The Kubernetes staging command enables `browser.controller`. The worker keeps
 MCP on 127.0.0.1:8098. Startup and liveness checks use the browser
