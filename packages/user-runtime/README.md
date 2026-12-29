@@ -139,7 +139,24 @@ npm pack
 
 Lifecycle regressions use signed owner credentials with the SDK's production validation enabled. `test/upgradeExpiredIdentity.test.ts` exercises an expired server leaf with a valid projection over real mTLS. `test/userPodService.test.ts` covers invalid projections and refused renewals.
 
-`USER_RUNTIME_LIVE=1 node --import tsx test/live/upgradeExpiredRuntime.ts config.private.json` creates an isolated owner on a real Kubernetes cluster. It checks an authenticated read after the first leaf expires, stops renewal, verifies that an expired projection blocks access and automatic replacement, then explicitly retires the idle fixture. It checks retained bytes after recovery and again after an authenticated upgrade. The configuration supplies `options` and a private evidence `output` path. The live journey removes its Pod and identity and records its retained fixture volume for operator cleanup.
+`USER_RUNTIME_LIVE=1 node --import tsx test/live/upgradeExpiredRuntime.ts config.private.json`
+creates a disposable owner in an isolated Kubernetes namespace. Supply
+`options`, a private evidence `output` path and, if the cohost requires a
+model mount, `initialConfiguration` for the first start. The test reads
+the Nexus marker after live certificate rotation. It then stops renewal,
+waits for expiry and checks that authentication and automatic replacement
+fail. It reads the marker again after explicit retirement and recovery,
+and once more after a drained upgrade.
+
+With `options.browser` enabled, watch the output for
+`awaitingBrowserIdentity`. The site has 90 seconds to provision the
+[browser identity](#browser-placement-and-ownership) for the generated
+`owner` and `resourceName`. The test checks both volume UIDs and reads
+a separate marker through the sidecar without opening any Chrome profile.
+It removes its Pod and runtime Secret. Dispose of the test namespace
+after reviewing the receipt, including the site-issued browser Secret,
+Services and retained test storage. Check the storage class reclaim policy
+before removing the namespace.
 
 `MOSS_RUNTIME_LIVE=1 MOSS_LIVE_NAMESPACE=moss-sessions MOSS_LIVE_KUBECONFIG=/private/kubeconfig node --import tsx test/live/secretRenewalSize.ts evidence.json` creates one isolated Secret containing 400 KiB of history. It verifies the legacy apply annotation limit with a server dry run, rejects wrong UID/version/owner patches without mutation, renews through the restricted controller's patch permission, verifies retained bytes and UID, and removes the fixture with a UID precondition. This journey was run against the real production cluster using the Moss account with `update=no`; it changes no runtime Pod, model configuration or RBAC.
 

@@ -7,19 +7,52 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { NexusVfsClient, NexusZoneApiClient, userRuntimeServerName } from '@nexus-ai-fs/vfs-client'
 import { projectedRuntimeCredential } from '../../src/runtimeSecret.js'
+import { browserResourceName } from '../../src/browserSidecar.js'
 import { UserPodService, userPodName, type UserPodOptions, type UserRuntimeConnectionConfig } from '../../src/userPodService.js'
 import { buildKubectlBaseArgs, readK8sResource, deleteK8sResource } from '../../src/k8sResources.js'
 
 assert.equal(process.env.USER_RUNTIME_LIVE, '1', 'Set USER_RUNTIME_LIVE=1 for real cluster acceptance')
-const settings = JSON.parse(await readFile(process.argv[2]!, 'utf8')) as { options: UserPodOptions; output: string; captureRuntimeLogs?: boolean }
+const settings = JSON.parse(await readFile(process.argv[2]!, 'utf8')) as {
+  options: UserPodOptions
+  output: string
+  initialConfiguration?: Record<string, string>
+  captureRuntimeLogs?: boolean
+}
 const owner = `pc3-runtime-credential-live-${randomUUID()}`
 const options = settings.options
 const base = buildKubectlBaseArgs(options.namespace, options.kubeconfig)
 const name = userPodName(owner, options.allocationId)
+const browser = browserResourceName(name)
 const issuer = NexusZoneApiClient.withMtls(options.issuer.endpoint, options.issuer.tls)
 const evidence: Record<string, unknown> = { owner, resourceName: name, startedAt: new Date().toISOString(), passed: false }
 const publish = () => writeFile(settings.output, JSON.stringify(evidence, null, 2), { mode: 0o600 })
 const execute = promisify(execFile)
+const marker = randomUUID()
+const checkBrowser = async (action: 'create' | 'read') => {
+  if (!options.browser) return
+  const volume = await readK8sResource(base, 'pvc', browser)
+  assert.equal(volume?.metadata.annotations?.['moss.sudo.dev/runtime-owner'], owner)
+  assert(volume?.metadata.uid)
+  if (action === 'create') {
+    assert.notEqual(volume.metadata.uid, evidence.originalVolumeUid)
+    evidence.browserVolumeUid = volume.metadata.uid
+  } else assert.equal(volume.metadata.uid, evidence.browserVolumeUid)
+  // Touch only the fixture marker, never inspect Chrome state or other files.
+  const script = `
+from pathlib import Path
+import sys
+if any(Path(p).exists() for p in ("/data/nexus", "/runtime-identity", "/runtime-config")):
+    sys.exit("runtime data visible to browser")
+path = Path("/var/lib/adb-profiles") / (".storage-test-" + sys.argv[1])
+if sys.argv[2] == "create":
+    with path.open("x") as f:
+        f.write(sys.argv[1])
+if path.read_text() != sys.argv[1]:
+    sys.exit("browser storage marker mismatch")
+`
+  await execute('kubectl', [...base, 'exec', name, '-c', 'ai-dev-browser-worker', '--',
+    'python3', '-c', script, marker, action], { timeout: 20_000 })
+}
 let first: UserPodService | undefined
 let upgraded: UserPodService | undefined
 const runtimeClient = async (config: UserRuntimeConnectionConfig) => {
@@ -44,8 +77,23 @@ try {
   for (const kind of ['pod', 'secret', 'service', 'pvc']) {
     assert.equal(await readK8sResource(base, kind, name), undefined, 'The live fixture must own newly created resources')
   }
+  if (options.browser) {
+    for (const kind of ['secret', 'service', 'pvc']) {
+      assert.equal(await readK8sResource(base, kind, browser), undefined, 'Browser fixture already exists')
+    }
+    // Let the site provision a distinct identity for this random owner.
+    evidence.awaitingBrowserIdentity = true
+    await publish()
+    const deadline = Date.now() + 90_000
+    while (!await readK8sResource(base, 'secret', browser)) {
+      if (Date.now() >= deadline) throw new Error('Timed out waiting for site browser credentials')
+      await delay(1000)
+    }
+    delete evidence.awaitingBrowserIdentity
+    await publish()
+  }
   first = new UserPodService(options, undefined, ready)
-  const connection = await first.resolve(owner)
+  const connection = await first.resolve(owner, settings.initialConfiguration)
   const initialPod = (await readK8sResource(base, 'pod', name))!
   const initialVolume = (await readK8sResource(base, 'pvc', name))!
   const initialSecret = (await readK8sResource(base, 'secret', name))!
@@ -60,6 +108,7 @@ try {
   evidence.oldCertificateExpiresAt = certificate.validTo
   evidence.originalPodUid = initialPod.metadata.uid
   evidence.originalVolumeUid = initialVolume.metadata.uid
+  await checkBrowser('create')
   await publish()
   await delay(Math.max(0, Date.parse(certificate.validTo) + 3000 - Date.now()))
   const readNonce = async (config: UserRuntimeConnectionConfig) => {
@@ -68,6 +117,7 @@ try {
     finally { reader.close() }
   }
   await readNonce(connection)
+  await checkBrowser('read')
   await first.close()
   const activeSecret = (await readK8sResource(base, 'secret', name))!
   const rotated = projectedRuntimeCredential(owner, activeSecret.data)
@@ -104,6 +154,7 @@ try {
   const restored = projectedRuntimeCredential(owner, (await readK8sResource(base, 'secret', name))!.data)
   assert.notEqual(restored.subjectId, rotated.subjectId)
   evidence.explicitRecoveryRetainedBytes = true
+  await checkBrowser('read')
   let drained = false
   const replacement = await upgraded.upgrade(owner, async previous => {
     assert(previous)
@@ -115,6 +166,8 @@ try {
   assert.notEqual((await readK8sResource(base, 'pod', name))!.metadata.uid, recovered.metadata.uid)
   assert.equal((await readK8sResource(base, 'pvc', name))!.metadata.uid, initialVolume.metadata.uid)
   await readNonce(replacement)
+  await checkBrowser('read')
+  if (options.browser) evidence.retainedBrowserVolumeAndBytes = true
   evidence.passed = true
   evidence.retainedVolumeAndBytes = true
   evidence.completedAt = new Date().toISOString()
