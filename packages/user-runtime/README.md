@@ -202,6 +202,19 @@ flowchart TB
   SIDE --- PROFILES
 ```
 
+The [Pod builder](src/userPodService.ts) asks the node's container runtime
+to start the runtime and browser containers side by side in **one gVisor
+sandbox per allocation**. The optional egress relay joins that same Pod.
+The configuration init container exits before the long-running containers
+start. No container engine runs inside the Pod.
+
+One `nexusd-cohost` can host several Agents. They share one browser
+service. With no open browser sessions, the cloud worker runs without
+Chrome or Xvfb. When Agents A and B open their own browsers, the worker
+starts two Chrome instances and two displays. An extra tab uses the
+existing browser. Closing both sessions releases those processes and
+leaves the Pod and sidecar running.
+
 A Kubernetes PersistentVolumeClaim (PVC) requests persistent storage.
 Each cloud environment already has one for Nexus data. A new environment
 with the browser sidecar gets a second claim. Only the sidecar mounts
@@ -214,8 +227,8 @@ mounted a Docker volume at `/profile` per organization and user. The
 sidecar cannot infer which Agent owns that profile. Enabling it does
 not import existing logins. Verify ownership before migrating a profile.
 
-SudoCloud and Kubernetes deployments of SudoPrivate share the
-[Pod builder](src/userPodService.ts) and [sidecar isolation tests](test/browserSidecar.test.ts).
+SudoCloud and Kubernetes deployments of SudoPrivate share this builder
+and its [sidecar isolation tests](test/browserSidecar.test.ts).
 SudoPrivate on macOS uses the Mac mini layout. SudoEdge on Linux uses
 systemd and starts Chrome with Xvfb on demand. In the Mac mini example,
 the ops Agent uses its own browser for administration. The ops service
