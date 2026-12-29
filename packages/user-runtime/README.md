@@ -280,11 +280,20 @@ again before removing the Pod. Rotate certificates through a drained restart.
 Verify TLS, host authorization and live ingress from the controller namespace
 before enabling a placement. Staging issues no credentials and changes no ACLs.
 
-A browser release change goes through the normal drain and rollback. Drain
-active browser work as well as model work. Recheck both PVC UIDs before
-cutover. A local retained volume pins recovery to its node. A missing
-previously enrolled claim requires reconciliation. Never adopt unknown
-temporary Chrome directories. The Pod network is shared. Enforce outbound
+Drain browser and model work together before changing a release. During
+an upgrade the controller keeps both observed PVC UIDs in memory through
+replacement and rollback. It checks them before removing a Pod, before
+creating its replacement and after authenticated readiness. If a claim
+changes, stop and reconcile storage before retrying. The controller cannot
+detect a same-name swap that predates its first observation. Verify both
+UIDs against the placement inventory before recovering a stopped environment.
+
+A stopped environment with a retained runtime Secret or Service still
+needs its original Nexus volume. Never attach stored browser profiles to
+a newly created Nexus volume during recovery. A retained local volume
+pins recovery to its node. Never adopt unknown temporary Chrome directories.
+
+The Pod network is shared. Enforce outbound
 policy and block raw debugging access from untrusted tasks before admission.
 Keep the worker's home, temporary directory and shared memory on dedicated
 emptyDir volumes. Discovery rejects a second mount, host PID or IPC,

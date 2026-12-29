@@ -200,6 +200,112 @@ void test('a stopped allocation never replaces a missing retained browser volume
   assert.equal((await resumed.inspectStorage('alice')).browserPvc?.uid, claim.metadata.uid)
 })
 
+void test('a stopped browser allocation cannot pair a retained profile with a new Nexus volume', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  await issue('alice')
+  const runtime = controller()
+  await runtime.resolve('alice')
+  await runtime.retire('alice')
+  const dataKey = 'pvc:' + name
+  const browserKey = 'pvc:' + browserResourceName(name)
+  const browser = kube.objects.get(browserKey)
+  const data = kube.objects.get(dataKey)!
+  kube.objects.delete(dataKey)
+  const resumed = controller()
+  await assert.rejects(resumed.resolve('alice'), /lost its retained volume/)
+  await assert.rejects(resumed.upgrade('alice', async () => assert.fail('must not drain')), /lost its retained volume/)
+  assert(!kube.objects.has(dataKey))
+  assert(!kube.objects.has('pod:' + name))
+  assert.equal(kube.objects.get(browserKey), browser)
+  kube.objects.set(dataKey, data)
+  await resumed.resolve('alice')
+  assert.equal((await resumed.inspectStorage('alice')).pvc?.uid, data.metadata.uid)
+})
+
+void test('a browser upgrade refuses to discard the live Pod if the Nexus PVC changes during drain', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  await issue('alice')
+  const runtime = controller()
+  await runtime.resolve('alice')
+  const data = kube.objects.get('pvc:' + name)!
+  const pod = kube.objects.get('pod:' + name)!
+  await assert.rejects(runtime.upgrade('alice', async () => { data.metadata.uid = randomUUID() }), /identity changed/)
+  assert.equal(kube.objects.get('pod:' + name), pod)
+})
+
+void test('a replaced claim blocks both candidate and rollback before either reattaches', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  await issue('alice')
+  const service = controller()
+  await service.resolve('alice')
+  const remove = kube.resources.remove
+  kube.resources.remove = async (kind, resource, uid) => {
+    await remove(kind, resource, uid)
+    if (kind === 'pods') kube.objects.get('pvc:' + name)!.metadata.uid = randomUUID()
+  }
+  await assert.rejects(service.upgrade('alice', async () => {}), (error: unknown) => {
+    assert(error instanceof AggregateError)
+    assert.equal(error.errors.length, 2)
+    for (const failure of error.errors) assert.match(failure.message, /identity changed/)
+    return true
+  })
+  assert(!kube.objects.has('pod:' + name))
+  assert.equal(kube.writes.filter(w => w.kind === 'pod').length, 1)
+})
+
+void test('a claim changed during readiness prevents publication and destructive rollback', async t => {
+  const { kube, issue } = setup(t)
+  const name = userPodName('alice')
+  await issue('alice')
+  let candidate: string | undefined
+  let drained = false
+  const service = new UserPodService(options, kube.resources, async () => {
+    if (drained) {
+      candidate = kube.objects.get('pod:' + name)!.metadata.uid
+      kube.objects.get('pvc:' + browserResourceName(name))!.metadata.uid = randomUUID()
+    }
+  })
+  t.after(() => service.close())
+  await service.resolve('alice')
+  await assert.rejects(service.upgrade('alice', async () => { drained = true }), (error: unknown) => {
+    assert(error instanceof AggregateError)
+    assert.equal(error.errors.length, 2)
+    for (const failure of error.errors) assert.match(failure.message, /identity changed/)
+    return true
+  })
+  assert(candidate)
+  assert.equal(kube.objects.get('pod:' + name)?.metadata.uid, candidate)
+  assert.equal(kube.writes.filter(w => w.kind === 'pod').length, 2)
+})
+
+void test('a runtime without a browser also refuses unusable retained Nexus storage', async t => {
+  const { kube, controller } = setup(t)
+  const { browser: _browser, ...plain } = options
+  const name = userPodName('alice')
+  const service = controller(plain)
+  await service.resolve('alice')
+  await service.retire('alice')
+  const key = 'pvc:' + name
+  const good = kube.objects.get(key)!
+  for (const bad of [
+    { ...good, status: { phase: 'Lost' } },
+    { ...good, metadata: { ...good.metadata, deletionTimestamp: new Date().toISOString() } },
+    { ...good, spec: { ...good.spec, volumeMode: 'Block' } },
+    { ...good, spec: { ...good.spec, storageClassName: 'other' } },
+    { ...good, spec: { ...good.spec, accessModes: ['ReadWriteMany'] } },
+  ]) {
+    kube.objects.set(key, bad)
+    await assert.rejects(service.resolve('alice'), /volume/)
+    assert(!kube.objects.has('pod:' + name))
+  }
+  kube.objects.set(key, good)
+  await service.resolve('alice')
+  assert.equal((await service.inspectStorage('alice')).pvc?.uid, good.metadata.uid)
+})
+
 const routed = { ...options, browser: { ...options.browser!, controller: true } }
 
 function controllerData(service: string, expired = false) {

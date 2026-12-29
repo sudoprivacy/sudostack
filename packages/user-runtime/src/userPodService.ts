@@ -37,6 +37,10 @@ const RUNTIME_PORT = 8443
 const CREDENTIAL_VALIDITY_SECS = 300
 
 // Observed only during a single upgrade, including any rollback.
+interface UpgradeStorage {
+  dataUid: string | undefined
+  browser: BrowserResources | undefined
+}
 interface BrowserResources {
   volumeUid: string
   secretVersion: string
@@ -454,6 +458,10 @@ export class UserPodService {
       if (pending) await pending
       const pod = await this.readAllocationResource('pod', name)
       if (pod && (pod.metadata.annotations?.[OWNER_ANNOTATION] !== ownerId || !pod.metadata.uid)) throw new Error('User Pod belongs to another owner or lacks an identity')
+      const dataUid = await this.volumeUid(ownerId, name)
+      if (!dataUid && (pod || await this.readAllocationResource('secret', name) || await this.readAllocationResource('service', name))) {
+        throw new Error('Nexus allocation has lost its retained volume')
+      }
       // The server may still present an older leaf. Renew the current signed
       // projection before attempting an authenticated drain of the same Pod.
       let previous: UserRuntimeConnectionConfig | undefined
@@ -480,8 +488,9 @@ export class UserPodService {
       const claim = userPodManifests(ownerId, this.options).claim
       const controller = this.options.browser?.controller || observed === 'controller'
       const browserResources = (this.options.browser || observed)
-        ? await this.ensureBrowser(ownerId, claim, { controller, retained: observed === undefined ? undefined : !!observed })
+        ? await this.ensureBrowser(ownerId, claim, { controller, retained: observed === undefined ? !!dataUid : !!observed })
         : undefined
+      const storage = { dataUid, browser: browserResources }
       await drain(previous)
       if (pod) await this.assertUpgradePod(ownerId, pod)
       const connection = this.connections.get(ownerId)
@@ -495,14 +504,16 @@ export class UserPodService {
       for (const key of ['sudocode.json', 'backend-config.json', POLICY_FILENAME]) {
         if (savedSecret?.data?.[key]) saved[key] = Buffer.from(savedSecret.data[key], 'base64').toString('utf8')
       }
-      if (browserResources) {
-        await this.ensureBrowser(ownerId, claim, { controller, retained: true, expected: browserResources })
-      }
+      const verifyStorage = () => Promise.all([
+        this.volumeUid(ownerId, name, dataUid),
+        browserResources && this.ensureBrowser(ownerId, claim, { controller, retained: true, expected: browserResources }),
+      ])
+      await verifyStorage()
       if (pod) {
         await this.resources.remove('pods', name, pod.metadata.uid!)
         await this.waitForPodRemoval(name)
       }
-      const next = this.open(ownerId, configuration, undefined, browserResources)
+      const next = this.open(ownerId, configuration, undefined, storage)
       this.connections.set(ownerId, next)
       try { return (await next).config }
       catch (error) {
@@ -516,10 +527,11 @@ export class UserPodService {
                 failed.metadata.annotations?.[SPEC_ANNOTATION] !== expected.metadata.annotations[SPEC_ANNOTATION]) {
                 throw new Error('Runtime rollback refused a replacement with another identity')
               }
+              await verifyStorage()
               await this.resources.remove('pods', name, failed.metadata.uid)
               await this.waitForPodRemoval(name)
             }
-            const restored = this.open(ownerId, saved, pod, browserResources)
+            const restored = this.open(ownerId, saved, pod, storage)
             this.connections.set(ownerId, restored)
             await restored
           } catch (rollbackError) {
@@ -742,12 +754,29 @@ export class UserPodService {
     }
   }
 
+  /** Both claims must remain the observed filesystems, even when their names are reused. */
+  private async volumeUid(ownerId: string, name: string, expected?: string): Promise<string | undefined> {
+    const pvc = await this.readAllocationResource('pvc', name)
+    if (expected && pvc?.metadata.uid !== expected) throw new Error('Retained volume identity changed')
+    if (!pvc) return undefined
+    const { metadata, spec } = pvc
+    if (metadata.name !== name || metadata.namespace !== this.options.namespace ||
+        metadata.annotations?.[OWNER_ANNOTATION] !== ownerId || !metadata.uid || metadata.deletionTimestamp) {
+      throw new Error('Runtime volume belongs to another owner or is terminating')
+    }
+    if (spec?.storageClassName !== this.options.storageClass || spec.volumeMode === 'Block' || pvc.status?.phase === 'Lost' ||
+        !Array.isArray(spec.accessModes) || spec.accessModes.length !== 1 || spec.accessModes[0] !== 'ReadWriteOnce') {
+      throw new Error('Runtime requires its retained filesystem volume')
+    }
+    return metadata.uid
+  }
+
   /** Revalidate the same resources before drain, removal and attachment, including rollback. */
   private async ensureBrowser(ownerId: string, claim: ReturnType<typeof userPodManifests>['claim'],
-    options: { controller: boolean; retained?: boolean; expected?: BrowserResources }): Promise<BrowserResources> {
+    options: { controller: boolean; retained: boolean; expected?: BrowserResources }): Promise<BrowserResources> {
     const { controller, expected } = options
     const name = browserResourceName(claim.metadata.name)
-    const read = async (kind: 'secret' | 'pvc' | 'service') => {
+    const read = async (kind: 'secret' | 'service') => {
       const object = await this.readAllocationResource(kind, name)
       if (object && (object.metadata.name !== name || object.metadata.namespace !== this.options.namespace ||
           object.metadata.annotations?.[OWNER_ANNOTATION] !== ownerId || !object.metadata.uid || object.metadata.deletionTimestamp)) {
@@ -755,7 +784,9 @@ export class UserPodService {
       }
       return object
     }
-    const [secret, storage, existing] = await Promise.all([read('secret'), read('pvc'), controller ? read('service') : undefined])
+    const [secret, storage, existing] = await Promise.all([
+      read('secret'), this.volumeUid(ownerId, name, expected?.volumeUid), controller ? read('service') : undefined,
+    ])
     if (!secret?.metadata.resourceVersion || !secret.metadata.uid) throw new Error('Browser requires distinct owner credentials')
     const secretVersion = secret.metadata.uid + '/' + secret.metadata.resourceVersion
     if (expected && secretVersion !== expected.secretVersion) throw new Error('Browser credentials changed during upgrade')
@@ -778,9 +809,7 @@ export class UserPodService {
       serviceUid = service?.metadata.uid
     }
     if (!storage) {
-      const retained = options.retained ?? (await this.readAllocationResource('pvc', claim.metadata.name)
-        || await this.readAllocationResource('secret', claim.metadata.name))
-      if (retained || expected) {
+      if (options.retained) {
         throw new Error('Browser allocation has lost its retained volume')
       }
       try {
@@ -789,18 +818,12 @@ export class UserPodService {
         if (!(error instanceof Error) || !error.message.includes('AlreadyExists')) throw error
       }
     }
-    const current = storage ?? await read('pvc')
-    if (expected && current?.metadata.uid !== expected.volumeUid) throw new Error('Browser volume identity changed')
-    if (!current?.metadata.uid || current.spec?.storageClassName !== this.options.storageClass ||
-        current.spec.volumeMode === 'Block' || current.status?.phase === 'Lost' ||
-        !Array.isArray(current.spec.accessModes) || current.spec.accessModes.length !== 1 ||
-        current.spec.accessModes[0] !== 'ReadWriteOnce') {
-      throw new Error('Browser requires its retained filesystem volume')
-    }
-    return { volumeUid: current.metadata.uid, serviceUid, secretVersion }
+    const volumeUid = storage ?? await this.volumeUid(ownerId, name)
+    if (!volumeUid) throw new Error('Browser requires its retained filesystem volume')
+    return { volumeUid, serviceUid, secretVersion }
   }
 
-  private async open(ownerId: string, suppliedConfiguration?: Record<string, string>, previousPod?: K8sResource, browserResources?: BrowserResources): Promise<UserPodConnection> {
+  private async open(ownerId: string, suppliedConfiguration?: Record<string, string>, previousPod?: K8sResource, storage?: UpgradeStorage): Promise<UserPodConnection> {
     const manifests = userPodManifests(ownerId, this.options)
     if (previousPod) {
       if (previousPod.metadata.annotations?.[OWNER_ANNOTATION] !== ownerId || !previousPod.spec) throw new Error('Runtime rollback requires the observed owner Pod')
@@ -832,8 +855,11 @@ export class UserPodService {
     const defaults = { 'sudocode.json': '{}', 'backend-config.json': '{"mounts":[]}',
       [POLICY_FILENAME]: JSON.stringify(createEgressPolicy()) }
     const savedSecret = await assertOwner('secret')
-    await assertOwner('service')
-    const existingClaim = await assertOwner('pvc')
+    const existingService = await assertOwner('service')
+    const existingClaim = await this.volumeUid(ownerId, name, storage?.dataUid)
+    if (!existingClaim && (existingPod || previousPod || savedSecret || existingService)) {
+      throw new Error('Nexus allocation has lost its retained volume')
+    }
     const saved: Record<string, string> = {}
     for (const key of Object.keys(defaults)) {
       const encoded = savedSecret?.data?.[key]
@@ -847,11 +873,12 @@ export class UserPodService {
     }
     const browser = checkPodStorage(name, manifests.pod.spec)
     if (existingPod?.spec && browser !== checkPodStorage(name, existingPod.spec)) throw new UserRuntimeUpdateRequiredError('runtime')
-    if (browser) await this.ensureBrowser(ownerId, manifests.claim, {
-      controller: browser === 'controller', retained: Boolean(existingPod || previousPod || savedSecret || existingClaim),
-      expected: browserResources,
+    const browserResources = browser && await this.ensureBrowser(ownerId, manifests.claim, {
+      controller: browser === 'controller', retained: !!existingClaim, expected: storage?.browser,
     })
-    await ensureCreated('pvc', manifests.claim)
+    if (!existingClaim) await ensureCreated('pvc', manifests.claim)
+    const dataUid = existingClaim ?? await this.volumeUid(ownerId, name)
+    if (!dataUid) throw new Error('Nexus requires its retained filesystem volume')
     let updates = Promise.resolve()
     const refresh = (replacement?: Record<string, string> | ((current: Record<string, string>) => Record<string, string>)) => {
       const update = updates.catch(() => {}).then(async () => {
@@ -869,7 +896,13 @@ export class UserPodService {
       updates = update
       return update
     }
+    // Both credential delivery and readiness can outlive the original claims.
+    const verifyVolumes = () => Promise.all([
+      this.volumeUid(ownerId, name, dataUid),
+      browserResources && this.volumeUid(ownerId, browserResourceName(name), browserResources.volumeUid),
+    ])
     await refresh()
+    await verifyVolumes()
     await ensureCreated('pod', manifests.pod)
     const pod = await assertOwner('pod')
     if (pod?.metadata.annotations?.[SPEC_ANNOTATION] !== manifests.pod.metadata.annotations[SPEC_ANNOTATION]) {
@@ -905,6 +938,7 @@ export class UserPodService {
     }
     projectionPodUid = readyPod.metadata.uid
     await this.ready(config, ownerId, this.lifecycle.signal)
+    await verifyVolumes()
     let timer: ReturnType<typeof setTimeout> | undefined
     let isActive = true
     const renew = async () => {
