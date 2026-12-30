@@ -2,6 +2,8 @@ import hashlib
 import json
 from pathlib import Path
 import plistlib
+import signal
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -84,6 +86,25 @@ class BrowserQualificationTest(unittest.TestCase):
             check.symlink_to(root / "checks/verify_control.py")
             with self.assertRaisesRegex(ValueError, "symlink"):
                 probe.verified_files(candidate, root)
+
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "requires POSIX signals")
+    def test_signal_during_probe_cannot_be_reported_as_success(self):
+        # A pipe wait treats InterruptedError as a transient interruption.
+        # Deliver the signal from the child after the parent starts reading.
+        code = """
+import signal, subprocess, sys
+from qualify_macos_browser import interrupted
+signal.signal(signal.SIGTERM, interrupted)
+subprocess.run([sys.executable, '-c',
+                'import os, signal, time; time.sleep(0.2); os.kill(os.getppid(), signal.SIGTERM)'],
+               capture_output=True, check=True, timeout=4)
+print('wrongly continued')
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(probe.__file__).parent,
+                                capture_output=True, timeout=10)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn(b"Browser qualification interrupted", result.stderr)
+        self.assertNotIn(b"wrongly continued", result.stdout)
 
     def test_failure_boots_out_only_the_temporary_job(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(probe.os, "getuid", return_value=501, create=True), \

@@ -180,7 +180,8 @@ def run(candidate, root, chrome):
 
 
 def interrupted(*_):
-    raise InterruptedError("Browser qualification interrupted")
+    # Pipe selectors retry InterruptedError. Exit through the cleanup contexts.
+    raise SystemExit("Browser qualification interrupted")
 
 
 if __name__ == "__main__":
