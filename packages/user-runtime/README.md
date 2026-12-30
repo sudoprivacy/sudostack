@@ -262,6 +262,24 @@ check invalidates the result. The check neither loads the LaunchAgent nor
 opens the managed profile, browser credentials, or network. Verify the
 running browser and private controller path separately after installation.
 
+Before enabling a Mac candidate, run its disposable browser check as the
+desktop user. Use a venv with the pinned ai-dev-browser Git install or a
+wheel whose local version is the first 10 or more characters of that commit.
+Verify the release and the wheel against the approved build before running.
+
+```sh
+"$VENV/bin/python3" -IB qualify_macos_browser.py --chrome "$CHROME_EXECUTABLE"
+```
+
+The check creates a temporary Aqua job on a random loopback port. It uses
+new test credentials, a private home and empty profiles. It drops the private
+controller listener even when the candidate enables it. The two checks come
+from the same Enterprise revision as the adapter. They exercise browser input,
+file transfer, handoff and revocation, then restart the worker and verify that
+only the intended Agent profiles retained the test cookies. The job is unloaded
+and the temporary directory is removed. A pass covers local browser behavior.
+It does not verify the live managed engine, remote mTLS or business access.
+
 Each cloud Pod serves one verified owner allocation. Set the trusted
 placement from [owner_browser.py](../../tools/deploy/owner_browser.py)
 on `UserPodOptions` before creating the service. The site supplies the

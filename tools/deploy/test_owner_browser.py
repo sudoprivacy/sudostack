@@ -24,7 +24,8 @@ class OwnerBrowserTest(unittest.TestCase):
             tool = repo / "tools/deploy/owner_browser.py"
             runtime = repo / "packages/user-runtime/src/browserSidecar.ts"
             verifier = tool.with_name("verify_macos_browser.py")
-            for file in (tool, runtime, verifier):
+            qualifier = tool.with_name("qualify_macos_browser.py")
+            for file in (tool, runtime, verifier, qualifier):
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text("initial")
 
@@ -51,6 +52,10 @@ class OwnerBrowserTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SudoStack"):
                     browser.verify_site_revision(revision, "kubernetes")
                 self.assertEqual(browser.verify_site_revision(revision, "linux"), revision)
+                qualifier.write_text("unreleased probe")
+                with self.assertRaisesRegex(ValueError, "SudoStack"):
+                    browser.verify_site_revision(revision, "macos")
+                qualifier.write_text("initial")
                 verifier.write_text("other verifier")
                 with self.assertRaisesRegex(ValueError, "SudoStack"):
                     browser.verify_site_revision(revision, "macos")
@@ -109,7 +114,7 @@ class OwnerBrowserTest(unittest.TestCase):
             manifest = b"container_serve.py\nengine_browser.py\nnew_module.py\n"
 
             def pinned(command, **kwargs):
-                if command[-1] == "c" * 40 + ":tools/deploy/verify_macos_browser.py":
+                if command[-1] in {"c" * 40 + ":tools/deploy/" + f for f in browser.MAC_CHECKS}:
                     return b"pinned native check"
                 if "ls-tree" in command:
                     self.assertEqual(command[-2], "b" * 40)
@@ -149,9 +154,15 @@ class OwnerBrowserTest(unittest.TestCase):
                     self.assertEqual(files[name], hashlib.sha256((args.output / name).read_bytes()).hexdigest())
                 self.assertNotIn("credentials", files)
                 if target == "macos":
-                    self.assertEqual(files["verify_macos_browser.py"], hashlib.sha256(b"pinned native check").hexdigest())
+                    for check in browser.MAC_CHECKS:
+                        self.assertEqual(files[check], hashlib.sha256(b"pinned native check").hexdigest())
+                    for probe in ("verify_control.py", "verify_profile.py"):
+                        expected = ("--credential-directory --native-accounts " + "b" * 40 +
+                                    ":deploy/ai-dev-browser/" + probe).encode()
+                        self.assertEqual(files["checks/" + probe], hashlib.sha256(expected).hexdigest())
                 else:
-                    self.assertNotIn("verify_macos_browser.py", files)
+                    self.assertTrue(set(browser.MAC_CHECKS).isdisjoint(files))
+                    self.assertFalse(any(name.startswith("checks/") for name in files))
 
     def test_native_services_have_private_credentials_and_no_public_listener(self):
         root = "/opt/owner-browser"

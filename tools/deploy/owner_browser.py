@@ -118,6 +118,9 @@ WantedBy=multi-user.target
 """.encode()
 
 
+MAC_CHECKS = ("verify_macos_browser.py", "qualify_macos_browser.py")
+
+
 def verify_site_revision(revision, target):
     # A site pins the staging code and its consumer together. Unrelated
     # commits on the same checkout do not affect the staged output.
@@ -126,7 +129,7 @@ def verify_site_revision(revision, target):
     repo = Path(__file__).resolve().parents[2]
     sources = ["tools/deploy/owner_browser.py"]
     if target == "macos":
-        sources.append("tools/deploy/verify_macos_browser.py")
+        sources.extend("tools/deploy/" + check for check in MAC_CHECKS)
     if target == "kubernetes":
         sources += ["packages/user-runtime/" + part for part in
                     ("src", "package.json", "package-lock.json", "tsconfig.json")]
@@ -195,10 +198,13 @@ def stage(args):
         if not re.fullmatch(r"160000 commit [0-9a-f]{40}\tai-dev-browser\n?", link):
             raise ValueError("Missing pinned ai-dev-browser source")
         if args.target == "macos":
-            files["verify_macos_browser.py"] = subprocess.check_output([
-                "git", "-C", str(Path(__file__).resolve().parents[2]), "show",
-                stack + ":tools/deploy/verify_macos_browser.py",
-            ])
+            for check in MAC_CHECKS:
+                files[check] = subprocess.check_output([
+                    "git", "-C", str(Path(__file__).resolve().parents[2]), "show",
+                    stack + ":tools/deploy/" + check,
+                ])
+            for probe in ("verify_control.py", "verify_profile.py"):
+                files["checks/" + probe] = source(probe)
         files["native.json"] = encoded({"account": args.account, "engineAccount": args.engine_account,
                                         "root": args.root,
                                         "aiDevBrowser": link.split()[2]})

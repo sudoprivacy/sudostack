@@ -1,0 +1,102 @@
+import hashlib
+import json
+from pathlib import Path
+import plistlib
+import subprocess
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import owner_browser
+import qualify_macos_browser as probe
+
+
+class BrowserQualificationTest(unittest.TestCase):
+    def setUp(self):
+        self.native = {"root": "/opt/owner-browser", "account": "desktop", "engineAccount": "ops"}
+        self.env = {"HOME": "/private/tmp/demo/home", "AI_DEV_BROWSER_ALLOW_LOOPBACK_NAV": "1"}
+        _, raw = owner_browser.native_service("macos", self.native["root"], "desktop", 8098,
+                                              engine_account="ops", controller_ip="10.0.0.9")
+        self.job = plistlib.loads(raw)
+
+    def test_qualification_uses_only_disposable_paths_and_loopback(self):
+        self.job["EnvironmentVariables"] = {"OTHER": "live"}
+        self.job["Sockets"] = {"listener": {"SockServiceName": "8099"}}
+        launch = probe.isolated_job(self.job, self.native, Path("/private/tmp/demo"), 59102, self.env)
+        args = launch["ProgramArguments"]
+        self.assertNotEqual(launch["Label"], self.job["Label"])
+        self.assertEqual(launch["EnvironmentVariables"], self.env)
+        self.assertNotIn("Sockets", launch)
+        self.assertNotIn("KeepAlive", launch)
+        self.assertIn("--controller-ip", self.job["ProgramArguments"])
+        for value in ("--controller-ip", "10.0.0.9", "8098", "controller-tls", self.native["root"]):
+            self.assertNotIn(value, str(launch))
+        self.assertEqual(args[args.index("--host") + 1], "127.0.0.1")
+        self.assertEqual(args[args.index("--port") + 1], "59102")
+        self.assertEqual(args[args.index("--native-accounts") + 1:args.index("--native-accounts") + 3],
+                         ["desktop", "ops"])
+        for path in ("credentials", "profiles", "run", "adapter/container_serve.py"):
+            self.assertIn("/private/tmp/demo/" + path, args)
+
+    def test_rejects_unexpected_bind_or_account(self):
+        for original, replacement in (("127.0.0.1", "0.0.0.0"), ("ops", "other")):
+            with self.subTest(original=original), self.assertRaises(ValueError):
+                args = [replacement if part == original else part for part in self.job["ProgramArguments"]]
+                probe.isolated_job(dict(self.job, ProgramArguments=args), self.native, Path("/tmp/demo"), 59102, self.env)
+
+    def test_sdk_pin_must_match_metadata(self):
+        rev = "a" * 40
+        def check(version, direct=None):
+            dist = SimpleNamespace(version=version, read_text=lambda _: json.dumps(direct or {}))
+            probe.check_sdk(dist, rev)
+        check("0.1+" + rev[:10])
+        check("0.1", {"vcs_info": {"vcs": "git", "commit_id": rev}})
+        for version in ("0.1", "0.1+aaaaaaa", "0.1+bbbbbbbbbb"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                check(version)
+        with self.assertRaises(ValueError):
+            check("0.1+" + rev, {"vcs_info": {"vcs": "git", "commit_id": "b" * 40}})
+
+    def test_private_copy_rejects_changed_or_redirected_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            candidate = base / "candidate"
+            (candidate / "checks").mkdir(parents=True)
+            (candidate / "adapter").mkdir()
+            files = {probe.PLIST: plistlib.dumps(self.job), "native.json": json.dumps(self.native).encode(),
+                     "adapter/container_serve.py": b"worker", "checks/verify_profile.py": b"profile",
+                     "checks/verify_control.py": b"control"}
+            for name, content in files.items():
+                (candidate / name).write_bytes(content)
+            (candidate / "adapter/extra.py").touch()
+            (candidate / "release.json").write_text(json.dumps({
+                "placement": "macos", "sha256": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}}))
+            root = base / "private"
+            root.mkdir()
+            self.assertEqual(probe.verified_files(candidate, root), (self.native, self.job))
+            self.assertFalse((root / "adapter/extra.py").exists())
+            check = candidate / "checks/verify_control.py"
+            check.write_text("modified")
+            with self.assertRaisesRegex(ValueError, "Digest mismatch"):
+                probe.verified_files(candidate, root)
+            check.unlink()
+            check.symlink_to(root / "checks/verify_control.py")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                probe.verified_files(candidate, root)
+
+    def test_failure_boots_out_only_the_temporary_job(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(probe.os, "getuid", return_value=501, create=True), \
+                patch.object(probe, "idle", return_value=True), \
+                patch.object(probe, "job_pid", side_effect=[None, 321, None]), \
+                patch.object(probe, "wait_for", side_effect=[RuntimeError("not ready"), None]), \
+                patch.object(subprocess, "run") as run:
+            job = probe.isolated_job(self.job, self.native, Path(folder), 59102, self.env)
+            with self.assertRaisesRegex(RuntimeError, "not ready"):
+                with probe.service(Path(folder), job, 59102):
+                    self.fail("a failed startup cannot run a probe")
+            self.assertEqual(run.call_args_list[-1].args[0], ["/bin/launchctl", "bootout", "gui/501/" + job["Label"]])
+
+
+if __name__ == "__main__":
+    unittest.main()
