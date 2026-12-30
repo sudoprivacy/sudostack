@@ -118,10 +118,31 @@ WantedBy=multi-user.target
 """.encode()
 
 
+def verify_site_revision(revision, target):
+    # A site pins the staging code and its consumer together. Unrelated
+    # commits on the same checkout do not affect the staged output.
+    if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("Pin a SudoStack commit in the site profile")
+    repo = Path(__file__).resolve().parents[2]
+    sources = ["tools/deploy/owner_browser.py"]
+    if target == "kubernetes":
+        sources += ["packages/user-runtime/" + part for part in
+                    ("src", "package.json", "package-lock.json", "tsconfig.json")]
+    git = ["git", "-C", str(repo)]
+    diff = subprocess.run([*git, "diff", "--no-ext-diff", "--quiet", revision + "^{commit}", "--", *sources],
+                          stderr=subprocess.DEVNULL)
+    if diff.returncode or subprocess.check_output([*git, "ls-files", "--others", "--exclude-standard",
+                                                  "--", *sources]):
+        raise ValueError(f"Use the SudoStack deployment sources at {revision}")
+    return revision
+
+
 def stage(args):
     site = json.loads(args.site.read_text())
-    if set(site) != {"placements"} or not isinstance(site["placements"], list) or args.target not in site["placements"]:
+    if (not isinstance(site, dict) or set(site) - {"sudostack", "placements"}
+            or not isinstance(site.get("placements"), list) or args.target not in site["placements"]):
         raise ValueError("Placement is not enabled at this site")
+    stack = verify_site_revision(site.get("sudostack"), args.target)
     if not re.fullmatch("[0-9a-f]{40}", args.revision):
         raise ValueError("Pin an Enterprise commit")
 
@@ -174,7 +195,7 @@ def stage(args):
         files["native.json"] = encoded({"account": args.account, "engineAccount": args.engine_account,
                                         "root": args.root,
                                         "aiDevBrowser": link.split()[2]})
-    files["release.json"] = encoded({"enterprise": args.revision, "placement": args.target,
+    files["release.json"] = encoded({"sudostack": stack, "enterprise": args.revision, "placement": args.target,
                                      "sha256": {path: hashlib.sha256(data).hexdigest()
                                                 for path, data in files.items()}})
     args.output.mkdir(mode=0o700)

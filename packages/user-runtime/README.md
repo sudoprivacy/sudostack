@@ -235,6 +235,14 @@ systemd and starts Chrome with Xvfb on demand. In the Mac mini example,
 the ops Agent uses its own browser for administration. The ops service
 can attach to an existing sudoapi usage page with approval for each action.
 
+The site profile selects the supported `placements` and pins a full
+`sudostack` commit. Run [the staging tool](../../tools/deploy/owner_browser.py)
+from that checkout. It verifies the staging source and, for Kubernetes,
+the shared runtime source and package inputs against the pin. The release
+receipt identifies both SudoStack and Enterprise. When staging a native
+worker, test the staged entrypoint with its own venv and `--help` outside
+the source checkout before changing any service.
+
 Each cloud Pod serves one verified owner allocation. Set the trusted
 placement from [owner_browser.py](../../tools/deploy/owner_browser.py)
 on `UserPodOptions` before creating the service. The site supplies the

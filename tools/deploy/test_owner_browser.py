@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import plistlib
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -16,6 +17,44 @@ class OwnerBrowserTest(unittest.TestCase):
         self.storage = {"kind": "StorageClass", "reclaimPolicy": "Retain",
                         "volumeBindingMode": "WaitForFirstConsumer", "metadata": {"name": "retained-local"}}
         self.runtime = {"kind": "RuntimeClass", "handler": "runsc", "metadata": {"name": "gvisor-installed"}}
+
+    def test_site_revision_validates_only_the_selected_deployment_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            tool = repo / "tools/deploy/owner_browser.py"
+            runtime = repo / "packages/user-runtime/src/browserSidecar.ts"
+            for file in (tool, runtime):
+                file.parent.mkdir(parents=True)
+                file.write_text("initial")
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE, text=True).strip()
+
+            git("init", "--quiet")
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgSign=false",
+                "commit", "--quiet", "-m", "fixture")
+            revision = git("rev-parse", "HEAD")
+            with patch.object(browser, "__file__", str(tool)):
+                for value in (None, "main", "a" * 40):
+                    with self.subTest(value=value), self.assertRaisesRegex(ValueError, "SudoStack"):
+                        browser.verify_site_revision(value, "linux")
+                (repo / "unrelated").write_text("ignored")
+                runtime.write_text("runtime change")
+                self.assertEqual(browser.verify_site_revision(revision, "macos"), revision)
+                with self.assertRaisesRegex(ValueError, "SudoStack"):
+                    browser.verify_site_revision(revision, "kubernetes")
+                runtime.write_text("initial")
+                self.assertEqual(browser.verify_site_revision(revision, "kubernetes"), revision)
+                runtime.with_name("local.ts").write_text("untracked source")
+                with self.assertRaisesRegex(ValueError, "SudoStack"):
+                    browser.verify_site_revision(revision, "kubernetes")
+                self.assertEqual(browser.verify_site_revision(revision, "linux"), revision)
+                tool.write_text("other staging version")
+                git("add", str(tool))
+                for target in ("macos", "linux", "kubernetes"):
+                    with self.subTest(target=target), self.assertRaisesRegex(ValueError, "SudoStack"):
+                        browser.verify_site_revision(revision, target)
 
     def test_runtime_storage_image_and_issuer_are_explicit(self):
         expected = {"runtimeClassName": "gvisor-installed", "storageClass": "retained-local",
@@ -47,10 +86,20 @@ class OwnerBrowserTest(unittest.TestCase):
             with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
                 browser.placement(*args, endpoint=endpoint)
 
-    def test_native_release_stages_the_execution_adapter_from_one_pin(self):
+    def test_unpinned_site_cannot_stage(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "site").write_text(json.dumps({"placements": ["macos", "linux"]}))
+            (root / "site").write_text(json.dumps({"placements": ["linux"]}))
+            args = argparse.Namespace(site=root / "site", target="linux", output=root / "candidate")
+            with self.assertRaisesRegex(ValueError, "SudoStack"):
+                browser.stage(args)
+            self.assertFalse(args.output.exists())
+
+    @patch.object(browser, "verify_site_revision", return_value="c" * 40)
+    def test_native_release_stages_the_execution_adapter_from_one_pin(self, verify):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "site").write_text(json.dumps({"sudostack": "c" * 40, "placements": ["macos", "linux"]}))
 
             manifest = b"container_serve.py\nengine_browser.py\nnew_module.py\n"
 
@@ -85,7 +134,9 @@ class OwnerBrowserTest(unittest.TestCase):
                     browser.stage(args)
                 native = json.loads((args.output / "native.json").read_text())
                 self.assertEqual((native["account"], native["engineAccount"]), ("browser", "engine"))
-                files = json.loads((args.output / "release.json").read_bytes())["sha256"]
+                release = json.loads((args.output / "release.json").read_bytes())
+                self.assertEqual(release["sudostack"], "c" * 40)
+                files = release["sha256"]
                 for script in manifest.decode().splitlines():
                     name = "adapter/" + script
                     self.assertEqual(files[name], hashlib.sha256((args.output / name).read_bytes()).hexdigest())
@@ -143,10 +194,11 @@ class OwnerBrowserTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 service("10.0.0.1", port=8099)
 
-    def test_stages_a_single_site_from_an_immutable_source(self):
+    @patch.object(browser, "verify_site_revision", return_value="c" * 40)
+    def test_stages_a_single_site_from_an_immutable_source(self, verify):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "site").write_text(json.dumps({"placements": ["kubernetes"]}))
+            (root / "site").write_text(json.dumps({"sudostack": "c" * 40, "placements": ["kubernetes"]}))
             (root / "storage").write_text(json.dumps(self.storage))
             (root / "runtime").write_text(json.dumps(self.runtime))
             args = argparse.Namespace(site=root / "site", output=root / "candidate", enterprise=root, revision="b" * 40,
