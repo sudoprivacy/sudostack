@@ -312,6 +312,9 @@ before enabling a placement. Staging issues no credentials and changes no ACLs.
 
 Inspect the admitted Pod before sending work. The controller compares
 the runtime class and both image references with the selected release.
+It checks the two worker token references against this allocation’s Secret
+and their assigned roles. Missing, duplicated, optional or swapped bindings
+prevent discovery, reuse and upgrade. The Pod check reads references only.
 Kubernetes can update an image without changing the Pod UID or the
 release annotation. A mismatch requires an explicit drained upgrade.
 A cached connection reuses the Pod read already made for admission.

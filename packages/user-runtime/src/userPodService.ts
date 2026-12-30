@@ -1,5 +1,5 @@
 import { checkControllerIdentity, checkControllerService, controllerService } from './browserController.js'
-import { BrowserSidecarSchema, browserWorkerName, browserResourceName, browserSidecar, checkPodStorage, type BrowserSidecar } from './browserSidecar.js'
+import { BrowserSidecarSchema, browserWorkerName, browserResourceName, browserSidecar, checkBrowserTokens, checkPodStorage, type BrowserSidecar } from './browserSidecar.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { BlockList, isIPv4, isIPv6 } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -842,10 +842,7 @@ export class UserPodService {
     if (!secret?.metadata.resourceVersion || !secret.metadata.uid) throw new Error('Browser requires distinct owner credentials')
     const secretVersion = secret.metadata.uid + '/' + secret.metadata.resourceVersion
     if (expected && secretVersion !== expected.secretVersion) throw new Error('Browser credentials changed during upgrade')
-    const [host, ai] = ['host-token', 'ai-token'].map(key => Buffer.from(secret?.data?.[key] ?? '', 'base64').toString().trim())
-    if (!host || !ai || host.length < 32 || ai.length < 32 || host === ai) {
-      throw new Error('Browser requires distinct owner credentials')
-    }
+    checkBrowserTokens(secret.data)
     let serviceUid: string | undefined
     if (controller) {
       if (expected && existing?.metadata.uid !== expected.serviceUid) throw new Error('Browser Service identity changed')

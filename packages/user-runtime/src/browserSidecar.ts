@@ -4,6 +4,20 @@ import { z } from 'zod'
 import type { K8sResource } from './k8sResources.js'
 
 export const browserWorkerName = 'ai-dev-browser-worker'
+const workerTokens = new Map([
+  ['AI_DEV_BROWSER_WORKER_HOST_TOKEN', 'host-token'],
+  ['AI_DEV_BROWSER_WORKER_AI_TOKEN', 'ai-token'],
+])
+
+export function checkBrowserTokens(data: K8sResource['data']): void {
+  const values = new Set<string>()
+  for (const key of workerTokens.values()) {
+    const value = Buffer.from(data?.[key] ?? '', 'base64').toString().trim()
+    if (value.length < 32 || values.has(value)) throw new Error('Browser requires distinct owner credentials')
+    values.add(value)
+  }
+}
+
 const profiles = 'browser-profiles'
 const privateMounts = new Map([
   [profiles, '/var/lib/adb-profiles'],
@@ -31,7 +45,6 @@ export function browserResourceName(name: string) { return name + '-browser' }
 /** No NodePort, no host filesystem, and no runtime identity or model credentials in the worker. */
 export function browserSidecar(name: string, options: BrowserSidecar, imagePullPolicy: string) {
   const resource = browserResourceName(name)
-  const secret = (key: string) => ({ secretKeyRef: { name: resource, key } })
   // The health listener is Pod-local. Keep probes independent of browser
   // egress settings and avoid starting a Python interpreter on every check.
   const check = {
@@ -48,8 +61,7 @@ export function browserSidecar(name: string, options: BrowserSidecar, imagePullP
         seccompProfile: { type: 'Localhost', localhostProfile: 'mosswork/browser.json' },
       },
       env: [
-        { name: 'AI_DEV_BROWSER_WORKER_HOST_TOKEN', valueFrom: secret('host-token') },
-        { name: 'AI_DEV_BROWSER_WORKER_AI_TOKEN', valueFrom: secret('ai-token') },
+        ...Array.from(workerTokens, ([name, key]) => ({ name, valueFrom: { secretKeyRef: { name: resource, key } } })),
         { name: 'AI_DEV_BROWSER_CHROME', value: '/usr/local/bin/browser-chrome' },
         options.controller ? { name: podAddress, valueFrom: { fieldRef: { fieldPath: 'status.podIP' } } }
           : { name: 'AI_DEV_BROWSER_LOCAL_ONLY', value: '1' },
@@ -83,13 +95,28 @@ const attachments = z.array(z.object({
 const containers = z.array(z.object({
   name: z.string(), targetContainerName: z.string().optional(),
   env: z.array(z.object({ name: z.string(), value: z.string().optional(), valueFrom: z.object({
-    secretKeyRef: z.object({ name: z.string(), key: z.string() }).optional(),
+    secretKeyRef: z.object({ name: z.string(), key: z.string(), optional: z.boolean().optional() }).optional(),
     fieldRef: z.object({ fieldPath: z.string() }).optional(),
   }).optional() })).optional(),
   envFrom: z.array(z.object({ secretRef: z.object({ name: z.string() }).optional() })).optional(),
   volumeMounts: z.array(z.object({ name: z.string(), mountPath: z.string(), readOnly: z.boolean().optional(),
     subPath: z.string().optional(), subPathExpr: z.string().optional() })).optional(),
 }))
+
+// The admitted Pod can differ from the submitted manifest. Inspect references
+// only. Checking a Secret's contents does not prove which worker consumes it.
+function checkWorkerTokens(resource: string, worker: z.infer<typeof containers>[number]): void {
+  const missing = new Map(workerTokens)
+  for (const env of worker.env ?? []) {
+    const ref = env.valueFrom?.secretKeyRef
+    if (!ref && !workerTokens.has(env.name)) continue
+    if (!ref || env.value || ref.optional || ref.name !== resource || ref.key !== missing.get(env.name)) {
+      throw new Error('Unexpected browser credential binding')
+    }
+    missing.delete(env.name)
+  }
+  if (missing.size || worker.envFrom?.some(src => src.secretRef)) throw new Error('Unexpected browser credential binding')
+}
 
 /** Discovery and rollback also see previous releases. Validate observed mounts, independently of desired options. */
 export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spec']>): false | 'local' | 'controller' {
@@ -107,9 +134,8 @@ export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spe
   const tls = volumes.filter(v => v.name === controllerMount.name)
   const secretShared = volumes.some(v => (v.name !== controllerMount.name && v.secret?.secretName === resource) ||
       v.projected?.sources.some(s => s.secret?.name === resource)) ||
-    all.some(c => c.envFrom?.some(src => src.secretRef?.name === resource) ||
-      c.env?.some(e => e.valueFrom?.secretKeyRef?.name === resource &&
-          (c !== sidecar || !['ai-token', 'host-token'].includes(e.valueFrom.secretKeyRef.key))))
+    all.some(c => c !== sidecar && (c.envFrom?.some(src => src.secretRef?.name === resource) ||
+      c.env?.some(e => e.valueFrom?.secretKeyRef?.name === resource)))
   if (secretShared) throw new Error('Unexpected browser credential sharing')
   if (!browser) {
     if (tls.length || all.some(c => c.name === browserWorkerName || c.volumeMounts?.some(m => m.name === profiles))) throw new Error('Missing browser profile claim')
@@ -121,18 +147,20 @@ export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spe
   // Chrome uses inherited pipes and Xvfb a filesystem socket. A second
   // mount or a shared process namespace defeats that isolation even when
   // the profile claim itself belongs to the right Agent environment.
-  const env = sidecar?.env ?? []
+  if (!sidecar) throw new Error('Unexpected browser storage or namespace sharing')
+  checkWorkerTokens(resource, sidecar)
+  const env = sidecar.env ?? []
   const ips = env.filter(e => e.name === podAddress)
   const loopback = env.filter(e => e.name === 'AI_DEV_BROWSER_LOCAL_ONLY')
   const controller = ips.length > 0
-  const tlsMounts = sidecar?.volumeMounts?.filter(m => m.name === controllerMount.name) ?? []
+  const tlsMounts = sidecar.volumeMounts?.filter(m => m.name === controllerMount.name) ?? []
   if (controller ? (ips.length !== 1 || ips[0]?.value || ips[0]?.valueFrom?.fieldRef?.fieldPath !== 'status.podIP' ||
       loopback.length || !isDeepStrictEqual(tlsMounts, [controllerMount]) ||
       !isDeepStrictEqual(tls, [controllerVolume(resource)]))
     : (tls.length || tlsMounts.length || loopback.length !== 1 || loopback[0]?.value !== '1')) {
     throw new Error('Unexpected browser controller configuration')
   }
-  const mounts = sidecar?.volumeMounts?.filter(m => m.name !== controllerMount.name) ?? []
+  const mounts = sidecar.volumeMounts?.filter(m => m.name !== controllerMount.name) ?? []
   const shared = all.some(c => c.targetContainerName === browserWorkerName ||
     (c !== sidecar && c.volumeMounts?.some(m => privateMounts.has(m.name) || m.name === controllerMount.name)))
   if (shared || spec.hostNetwork || spec.hostPID || spec.hostIPC || spec.shareProcessNamespace ||

@@ -529,6 +529,66 @@ void test('the private controller selects its owner while the cohost retains its
   await assert.rejects(controller(routed).resolve('alice'), /another owner/)
 })
 
+void test('admission binds both browser token roles exclusively to their allocation', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  const resource = browserResourceName(name)
+  await issue('alice')
+  const service = controller()
+  await service.resolve('alice')
+  const pod = kube.objects.get('pod:' + name)!
+  const spec = pod.spec!
+  const containers = spec.containers as Array<{ name: string; env: object[] }>
+  const worker = containers.find(c => c.name === 'ai-dev-browser-worker')!
+  const original = worker.env
+  const host = 'AI_DEV_BROWSER_WORKER_HOST_TOKEN'
+  const ai = 'AI_DEV_BROWSER_WORKER_AI_TOKEN'
+  const ref = (name: string, key: string, source = resource, optional = false) =>
+    ({ name, valueFrom: { secretKeyRef: { name: source, key, optional } } })
+  const rest = original.filter(v => ![host, ai].includes((v as { name: string }).name))
+  const hostRef = ref(host, 'host-token'), aiRef = ref(ai, 'ai-token')
+  worker.env = [aiRef, ...rest, hostRef]
+  assert.equal(checkPodStorage(name, spec), 'local')
+  for (const invalid of [
+    [ref(host, 'ai-token'), ref(ai, 'host-token')],
+    [ref(host, 'host-token', browserResourceName(userPodName('alice', 'second'))), aiRef],
+    [hostRef, ref(ai, 'ai-token', browserResourceName(userPodName('bob')))],
+    [hostRef], [aiRef], [hostRef, aiRef, hostRef],
+    [hostRef, ref(ai, 'ai-token', resource, true)],
+    [hostRef, aiRef, ref('EXTRA', 'host-token')],
+    [hostRef, aiRef, ref('EXTRA', 'runtime-key', name)],
+    [{ name: host, value: 'synthetic' }, aiRef],
+  ]) {
+    worker.env = [...rest, ...invalid]
+    assert.throws(() => checkPodStorage(name, spec), /browser credential/)
+  }
+  worker.env = original
+  assert.throws(() => checkPodStorage(name, { ...spec, containers: containers.map(c => c !== worker ? c :
+    { ...worker, envFrom: [{ secretRef: { name } }] }) }), /browser credential/)
+})
+
+void test('a worker using the wrong owner Secret cannot be adopted on a cached connection or upgrade', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  const secret = await issue('alice')
+  Object.assign(secret.data!, controllerData(browserResourceName(name)))
+  const service = controller(routed)
+  await service.resolve('alice')
+  const pod = kube.objects.get('pod:' + name)!
+  const spec = pod.spec!
+  const containers = spec.containers as Array<{ name: string; env: Array<{ name: string; valueFrom?: { secretKeyRef: { name: string } } }> }>
+  const worker = containers.find(c => c.name === 'ai-dev-browser-worker')!
+  const source = worker.env.find(e => e.name === 'AI_DEV_BROWSER_WORKER_HOST_TOKEN')!.valueFrom!.secretKeyRef
+  source.name = browserResourceName(userPodName('bob'))
+  await assert.rejects(service.find('alice'), /browser credential/)
+  await assert.rejects(service.resolve('alice'), /browser credential/)
+  await assert.rejects(controller(routed).find('alice'), /browser credential/)
+  await assert.rejects(service.upgrade('alice', async () => assert.fail('must not drain')), /browser credential/)
+  assert.equal(kube.objects.get('pod:' + name), pod)
+  source.name = browserResourceName(name)
+  assert(await service.find('alice'))
+})
+
 void test('an invalid controller identity never drains a working loopback release', async t => {
   const { kube, controller, issue } = setup(t)
   const name = userPodName('alice')
