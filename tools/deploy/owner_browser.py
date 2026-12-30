@@ -125,6 +125,8 @@ def verify_site_revision(revision, target):
         raise ValueError("Pin a SudoStack commit in the site profile")
     repo = Path(__file__).resolve().parents[2]
     sources = ["tools/deploy/owner_browser.py"]
+    if target == "macos":
+        sources.append("tools/deploy/verify_macos_browser.py")
     if target == "kubernetes":
         sources += ["packages/user-runtime/" + part for part in
                     ("src", "package.json", "package-lock.json", "tsconfig.json")]
@@ -192,6 +194,11 @@ def stage(args):
                                         args.revision, "ai-dev-browser"], text=True)
         if not re.fullmatch(r"160000 commit [0-9a-f]{40}\tai-dev-browser\n?", link):
             raise ValueError("Missing pinned ai-dev-browser source")
+        if args.target == "macos":
+            files["verify_macos_browser.py"] = subprocess.check_output([
+                "git", "-C", str(Path(__file__).resolve().parents[2]), "show",
+                stack + ":tools/deploy/verify_macos_browser.py",
+            ])
         files["native.json"] = encoded({"account": args.account, "engineAccount": args.engine_account,
                                         "root": args.root,
                                         "aiDevBrowser": link.split()[2]})

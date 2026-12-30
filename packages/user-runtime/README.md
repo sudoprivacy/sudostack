@@ -246,6 +246,22 @@ receipt identifies both SudoStack and Enterprise. When staging a native
 worker, test the staged entrypoint with its own venv and `--help` outside
 the source checkout before changing any service.
 
+For a Mac with managed SudoCode, verify the candidate hashes first.
+Then, on the target Mac as the intended browser desktop user, run the
+read-only check from the candidate directory. Use the system LaunchDaemon
+label for the Agent that will control this browser.
+
+```sh
+python3 -IB verify_macos_browser.py --engine-label "$OPS_LABEL" < native.json
+```
+
+This compares the two staged accounts with the current console user and
+the running managed job. It follows a launcher wrapper to its Nexus process
+and ignores unrelated nodes on the same Mac. A job restart during the
+check invalidates the result. The check neither loads the LaunchAgent nor
+opens the managed profile, browser credentials, or network. Verify the
+running browser and private controller path separately after installation.
+
 Each cloud Pod serves one verified owner allocation. Set the trusted
 placement from [owner_browser.py](../../tools/deploy/owner_browser.py)
 on `UserPodOptions` before creating the service. The site supplies the
