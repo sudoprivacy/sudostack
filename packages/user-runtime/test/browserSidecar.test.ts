@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { test, type TestContext } from 'node:test'
 import { NexusZoneApiClient } from '@nexus-ai-fs/vfs-client'
 import { browserResourceName, browserSidecar, checkPodStorage } from '../src/browserSidecar.js'
+import type { K8sResource } from '../src/k8sResources.js'
 import { UserPodService, userPodName, UserRuntimeUpdateRequiredError, type UserPodOptions } from '../src/userPodService.js'
 import { runtimeCredential, runtimeIssuer } from './runtimeCredential.js'
 import { userPodPlatform } from './userPodPlatform.js'
@@ -197,6 +198,115 @@ void test('discovery fences private display sockets, shared memory and process h
   await assert.rejects(service.inspectStorage('alice'), /Unexpected browser/)
 })
 
+function replaceWorker(pod: K8sResource, next: string) {
+  const spec = structuredClone(pod.spec!)
+  const containers = spec.containers as Array<{ name: string; image: string }>
+  containers.find(c => c.name === 'ai-dev-browser-worker')!.image = next
+  return { ...pod, spec }
+}
+
+void test('browser image drift under an unchanged Pod UID and spec annotation blocks cached and cold resolution', async t => {
+  const { kube, controller, issue } = setup(t)
+  await issue('alice')
+  const service = controller()
+  await service.resolve('alice')
+  const name = 'pod:' + userPodName('alice')
+  const original = kube.objects.get(name)!
+  kube.objects.set(name, replaceWorker(original, image('b')))
+  const writes = kube.writes.length
+  assert.equal((await service.inspect('alice')).isDrifted, true)
+  for (const client of [service, controller()]) {
+    await assert.rejects(client.resolve('alice'), UserRuntimeUpdateRequiredError)
+  }
+  assert.equal(kube.writes.length, writes)
+  assert.equal(kube.objects.get(name)!.metadata.uid, original.metadata.uid)
+  await service.upgrade('alice', async previous => { assert(previous) })
+  assert.equal((await service.inspect('alice')).isDrifted, false)
+})
+
+void test('a worker image changed at admission cannot pass readiness', async t => {
+  const { kube, controller, issue } = setup(t)
+  await issue('alice')
+  const name = 'pod:' + userPodName('alice')
+  const write = kube.resources.write
+  kube.resources.write = async (...args) => {
+    const receipt = await write(...args)
+    if (args[0].kind === 'Pod') kube.objects.set(name, replaceWorker(kube.objects.get(name)!, image('b')))
+    return receipt
+  }
+  await assert.rejects(controller().resolve('alice'), UserRuntimeUpdateRequiredError)
+})
+
+for (const change of ['image', 'cohost', 'class', 'uid', 'deleting', 'unready']) {
+  void test(`readiness must not publish a changed Pod (${change})`, async t => {
+    const { kube, issue } = setup(t)
+    await issue('alice')
+    const key = 'pod:' + userPodName('alice')
+    let checks = 0
+    const service = new UserPodService(options, kube.resources, async () => {
+      checks++
+      const current = structuredClone(kube.objects.get(key)!)
+      if (change === 'uid') current.metadata.uid = randomUUID()
+      if (change === 'deleting') current.metadata.deletionTimestamp = new Date().toISOString()
+      if (change === 'unready') current.status!.conditions = []
+      if (change === 'class') current.spec!.runtimeClassName = 'other'
+      if (change === 'cohost') (current.spec!.containers as { image: string }[])[0]!.image = 'cohost:different'
+      kube.objects.set(key, change === 'image' ? replaceWorker(current, image('b')) : current)
+    })
+    t.after(() => service.close())
+    await assert.rejects(service.resolve('alice'), /identity changed|explicit runtime upgrade|no longer ready/)
+    assert.equal(checks, 1)
+  })
+}
+
+for (const race of ['admission', 'readiness', 'collision', 'unconfirmed']) {
+  void test(`rollback removes only the Pod identified by this create response (${race})`, async t => {
+    const { kube, issue } = setup(t)
+    const key = 'pod:' + userPodName('alice')
+    await issue('alice')
+    let drained = false
+    let survivor: string | undefined
+    function replacePod() {
+      const current = structuredClone(kube.objects.get(key)!)
+      survivor = randomUUID()
+      current.metadata.uid = survivor
+      kube.objects.set(key, current)
+    }
+    const service = new UserPodService(options, kube.resources, async () => {
+      if (drained && race === 'readiness') {
+        replacePod()
+        throw new Error('candidate unavailable')
+      }
+    })
+    t.after(() => service.close())
+    await service.resolve('alice')
+    const before = await service.inspectStorage('alice')
+    const write = kube.resources.write
+    kube.resources.write = async (...args) => {
+      const receipt = await write(...args)
+      if (args[0].kind !== 'Pod' || race === 'readiness') return receipt
+      if (race === 'unconfirmed') {
+        survivor = receipt?.uid
+        return
+      }
+      replacePod()
+      if (race === 'collision') throw new Error('AlreadyExists')
+      return receipt
+    }
+    await assert.rejects(service.upgrade('alice', async () => { drained = true }), (error: unknown) => {
+      assert(error instanceof AggregateError)
+      assert.match(error.errors[1].message, /another identity/)
+      return true
+    })
+    assert.ok(survivor)
+    assert.equal(kube.objects.get(key)?.metadata.uid, survivor)
+    assert.equal(kube.writes.filter(w => w.kind === 'pod').length, 2)
+    const after = await service.inspectStorage('alice')
+    assert.deepEqual(after.browserPvc, before.browserPvc)
+    assert.deepEqual(after.pvc, before.pvc)
+  })
+}
+
 void test('worker upgrades use normal drain, preserve both claims and restore the old sidecar on failure', async t => {
   const { kube, controller, issue } = setup(t)
   const name = userPodName('alice')
@@ -209,8 +319,9 @@ void test('worker upgrades use normal drain, preserve both claims and restore th
   await assert.rejects(updated.resolve('alice'), UserRuntimeUpdateRequiredError)
   const write = kube.resources.write
   t.mock.method(kube.resources, 'write', async (manifest: Record<string, unknown>, verb?: 'create' | 'apply') => {
-    await write(manifest, verb)
+    const receipt = await write(manifest, verb)
     if (manifest.kind === 'Pod' && JSON.stringify(manifest).includes(image('b'))) kube.objects.get('pod:' + name)!.status = { phase: 'Failed' }
+    return receipt
   })
   await assert.rejects(updated.upgrade('alice', async previous => { assert(previous) }), /exited before/)
   const after = await updated.inspectStorage('alice')

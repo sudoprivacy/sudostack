@@ -27,13 +27,14 @@ function fixture(t: TestContext) {
   t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const write = kube.resources.write
   kube.resources.write = async (manifest, verb) => {
-    await write(manifest, verb)
+    const receipt = await write(manifest, verb)
     if (manifest.kind === 'Pod') {
       const metadata = manifest.metadata as { name: string }
       const pod = kube.objects.get(`pod:${metadata.name}`)!
       const image = (pod.spec!.containers as Array<{ image: string }>)[0]!.image
       pod.status!.containerStatuses = [{ name: 'runtime', imageID: versions.get(image)!.image.digest }]
     }
+    return receipt
   }
   kube.resources.observe = async name => {
     const pod = kube.objects.get(`pod:${name}`)!

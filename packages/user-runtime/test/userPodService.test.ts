@@ -402,9 +402,10 @@ void test('a failed replacement restores the prior owner image and model configu
   const pvc = kube.objects.get('pvc')
   const write = kube.resources.write
   t.mock.method(kube.resources, 'write', async (manifest: Record<string, unknown>, verb?: 'create' | 'apply') => {
-    await write(manifest, verb)
+    const receipt = await write(manifest, verb)
     const container = (manifest.spec as { containers?: Array<{ image: string }> })?.containers?.[0]
     if (manifest.kind === 'Pod' && container?.image === 'runtime:broken') kube.objects.get('pod')!.status = { phase: 'Failed' }
+    return receipt
   })
   const service = new UserPodService({ ...options, image: 'runtime:broken' }, kube.resources, async () => {})
   t.after(() => service.close())
@@ -559,9 +560,10 @@ void test('a matching requested image cannot hide a running image with another d
   kube.resources.observe = async () => ({ version: 'nexusd-cohost v0.2.28 (sudocode b2e2c57, nexus-vfs v0.8.10) (plugin-abi 7)', binaryDigest: digest })
   const write = kube.resources.write
   t.mock.method(kube.resources, 'write', async (manifest: Record<string, unknown>, verb?: 'create' | 'apply') => {
-    await write(manifest, verb)
+    const receipt = await write(manifest, verb)
     if (manifest.kind === 'Pod') kube.objects.get('pod')!.status!.containerStatuses =
       [{ name: 'runtime', imageID: `sha256:${'b'.repeat(64)}` }]
+    return receipt
   })
   const service = new UserPodService({ ...options, release }, kube.resources, async () => {})
   t.after(() => service.close())

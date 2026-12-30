@@ -11,7 +11,7 @@ export function userPodPlatform(isScopedByName = false) {
   const writes: Array<{ kind: string; manifest: Record<string, unknown> }> = []
   const resources: UserPodResources = {
     async read(kind, name) { return objects.get(key(kind, name)) },
-    async write(manifest) {
+    async write(manifest, verb) {
       const kind = manifest.kind === 'PersistentVolumeClaim' ? 'pvc' : String(manifest.kind).toLowerCase()
       writes.push({ kind, manifest })
       const metadata = manifest.metadata as K8sResource['metadata']
@@ -26,6 +26,7 @@ export function userPodPlatform(isScopedByName = false) {
         ...(nodePort ? { spec: { ...manifest.spec as object,
           ports: [{ name: 'nexus', port: 8443, targetPort: 8443, nodePort: isScopedByName ? ports.get(metadata.name)! : 31443 }] } } : {}),
         ...(kind === 'pod' ? { status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] } } : {}) })
+      if (verb === 'create' && kind === 'pod') return { uid: objects.get(key(kind, metadata.name))!.metadata.uid! }
     },
     async list(kind, selector) {
       const [label, value] = selector.split('=')

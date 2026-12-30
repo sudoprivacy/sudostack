@@ -3,7 +3,7 @@ import { controllerMount, controllerVolume, podAddress } from './browserControll
 import { z } from 'zod'
 import type { K8sResource } from './k8sResources.js'
 
-const worker = 'ai-dev-browser-worker'
+export const browserWorkerName = 'ai-dev-browser-worker'
 const profiles = 'browser-profiles'
 const privateMounts = new Map([
   [profiles, '/var/lib/adb-profiles'],
@@ -41,7 +41,7 @@ export function browserSidecar(name: string, options: BrowserSidecar, imagePullP
   }
   return {
     container: {
-      name: worker, image: options.image, imagePullPolicy,
+      name: browserWorkerName, image: options.image, imagePullPolicy,
       securityContext: {
         runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, allowPrivilegeEscalation: false,
         readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] },
@@ -102,7 +102,7 @@ export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spe
   }
   const regular = containers.parse(spec.containers ?? [])
   const all = [...regular, ...containers.parse(spec.initContainers ?? []), ...containers.parse(spec.ephemeralContainers ?? [])]
-  const sidecar = regular.find(c => c.name === worker)
+  const sidecar = regular.find(c => c.name === browserWorkerName)
   const resource = browserResourceName(name)
   const tls = volumes.filter(v => v.name === controllerMount.name)
   const secretShared = volumes.some(v => (v.name !== controllerMount.name && v.secret?.secretName === resource) ||
@@ -112,7 +112,7 @@ export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spe
           (c !== sidecar || !['ai-token', 'host-token'].includes(e.valueFrom.secretKeyRef.key))))
   if (secretShared) throw new Error('Unexpected browser credential sharing')
   if (!browser) {
-    if (tls.length || all.some(c => c.name === worker || c.volumeMounts?.some(m => m.name === profiles))) throw new Error('Missing browser profile claim')
+    if (tls.length || all.some(c => c.name === browserWorkerName || c.volumeMounts?.some(m => m.name === profiles))) throw new Error('Missing browser profile claim')
     return false
   }
   if (browser.claimName !== browserResourceName(name) || browser.readOnly) {
@@ -133,7 +133,7 @@ export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spe
     throw new Error('Unexpected browser controller configuration')
   }
   const mounts = sidecar?.volumeMounts?.filter(m => m.name !== controllerMount.name) ?? []
-  const shared = all.some(c => c.targetContainerName === worker ||
+  const shared = all.some(c => c.targetContainerName === browserWorkerName ||
     (c !== sidecar && c.volumeMounts?.some(m => privateMounts.has(m.name) || m.name === controllerMount.name)))
   if (shared || spec.hostNetwork || spec.hostPID || spec.hostIPC || spec.shareProcessNamespace ||
       mounts.length !== privateMounts.size || new Set(mounts.map(m => m.name)).size !== privateMounts.size ||

@@ -21,6 +21,7 @@ const ResourceSchema = z.object({
   data: z.record(z.string(), z.string()).optional(),
 }).passthrough()
 export type K8sResource = z.infer<typeof ResourceSchema>
+export type PodCreation = { uid: string }
 
 export function buildKubectlBaseArgs(namespace: string, kubeconfig?: string): string[] {
   return [...(kubeconfig ? ['--kubeconfig', kubeconfig] : []), '--namespace', namespace]
@@ -51,7 +52,7 @@ export async function listK8sResources(base: string[], kind: 'pods', selector: s
 }
 
 /** Keep credentials in stdin and report only the Kubernetes error category. */
-export async function kubectlApply(base: string[], manifest: Record<string, unknown>, verb: 'apply' | 'create' | 'patch' = 'apply'): Promise<void> {
+export async function kubectlApply(base: string[], manifest: Record<string, unknown>, verb: 'apply' | 'create' | 'patch' = 'apply'): Promise<void | PodCreation> {
   if (verb === 'patch') {
     const secret = ResourceSchema.parse(manifest)
     const owner = secret.metadata.annotations?.['moss.sudo.dev/runtime-owner']
@@ -81,7 +82,7 @@ export async function kubectlApply(base: string[], manifest: Record<string, unkn
 /** Delete exactly the observed object, preserving a concurrently replaced resource with the same name. */
 export async function deleteK8sResource(base: string[], namespace: string, kind: 'pods' | 'secrets', name: string, uid: string): Promise<void> {
   if (!uid || !/^[a-z0-9-]+$/.test(namespace) || !/^[a-z0-9-]+$/.test(name)) throw new Error('Invalid owned Kubernetes resource')
-  return kubectlJsonRequest(base, ['delete', '--raw', `/api/v1/namespaces/${namespace}/${kind}/${name}`, '-f', '-'],
+  await kubectlJsonRequest(base, ['delete', '--raw', `/api/v1/namespaces/${namespace}/${kind}/${name}`, '-f', '-'],
     { apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid }, gracePeriodSeconds: 30 }, 'delete')
 }
 
@@ -101,23 +102,31 @@ export async function refreshK8sPodProjection(base: string[], name: string, uid:
   }
 }
 
-async function kubectlJsonRequest(base: string[], args: string[], manifest: Record<string, unknown> | Record<string, unknown>[] | undefined, verb: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn('kubectl', [...base, ...args], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true })
+async function kubectlJsonRequest(base: string[], args: string[], manifest: Record<string, unknown> | Record<string, unknown>[] | undefined, verb: string): Promise<void | PodCreation> {
+  // A later GET by name can already describe a replacement. Capture the UID
+  // from the create response itself. Never collect Secret or delete output.
+  const pod = verb === 'create' && !Array.isArray(manifest) && manifest?.kind === 'Pod'
+  const command = pod ? [...args, '-o', 'jsonpath={.metadata.uid}'] : args
+  return new Promise((resolve, reject) => {
+    const child = spawn('kubectl', [...base, ...command], { stdio: ['pipe', pod ? 'pipe' : 'ignore', 'pipe'], windowsHide: true })
+    let uid = ''
+    child.stdout?.on('data', data => { uid = (uid + data.toString()).slice(0, 129) })
     let stderr = ''
     const timer = setTimeout(() => {
       child.kill()
       reject(new Error(`kubectl ${verb} timed out`))
     }, 60_000)
-    child.stderr.on('data', data => { stderr = (stderr + data.toString()).slice(-32_768) })
-    child.stdin.on('error', () => {})
+    child.stderr!.on('data', data => { stderr = (stderr + data.toString()).slice(-32_768) })
+    child.stdin!.on('error', () => {})
     child.on('error', error => { clearTimeout(timer); reject(error) })
     child.on('close', code => {
       clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(formatKubectlApplyError(code, stderr, verb))
+      if (code !== 0) reject(formatKubectlApplyError(code, stderr, verb))
+      else if (!pod) resolve()
+      else if (/^[a-zA-Z0-9-]{1,128}$/.test(uid)) resolve({ uid })
+      else reject(new Error('Kubernetes did not confirm the created Pod UID'))
     })
-    child.stdin.end(manifest === undefined ? undefined : JSON.stringify(manifest))
+    child.stdin!.end(manifest === undefined ? undefined : JSON.stringify(manifest))
   })
 }
 

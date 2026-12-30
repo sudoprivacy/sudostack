@@ -299,6 +299,18 @@ again before removing the Pod. Rotate certificates through a drained restart.
 Verify TLS, host authorization and live ingress from the controller namespace
 before enabling a placement. Staging issues no credentials and changes no ACLs.
 
+Inspect the admitted Pod before sending work. The controller compares
+the runtime class and both image references with the selected release.
+Kubernetes can update an image without changing the Pod UID or the
+release annotation. A mismatch requires an explicit drained upgrade.
+A cached connection reuses the Pod read already made for admission.
+
+Custom Kubernetes writers must return `{ uid }` from the Pod creation
+response. The built-in writer requests only this field. The controller
+checks the same UID through authenticated readiness. Rollback deletes a
+failed candidate only by its confirmed UID. If creation was ambiguous
+or another Pod took its name, inspect the live allocation before retrying.
+
 Drain browser and model work together before changing a release. During
 an upgrade the controller keeps both observed PVC UIDs in memory through
 replacement and rollback. It checks them before removing a Pod, before
