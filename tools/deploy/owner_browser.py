@@ -203,8 +203,8 @@ def stage(args):
                     "git", "-C", str(Path(__file__).resolve().parents[2]), "show",
                     stack + ":tools/deploy/" + check,
                 ])
-            for probe in ("verify_control.py", "verify_profile.py"):
-                files["checks/" + probe] = source(probe)
+        for probe in ("verify_control.py", "verify_profile.py"):
+            files["checks/" + probe] = source(probe)
         files["native.json"] = encoded({"account": args.account, "engineAccount": args.engine_account,
                                         "root": args.root,
                                         "aiDevBrowser": link.split()[2]})

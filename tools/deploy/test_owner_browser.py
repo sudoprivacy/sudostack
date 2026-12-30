@@ -156,13 +156,16 @@ class OwnerBrowserTest(unittest.TestCase):
                 if target == "macos":
                     for check in browser.MAC_CHECKS:
                         self.assertEqual(files[check], hashlib.sha256(b"pinned native check").hexdigest())
-                    for probe in ("verify_control.py", "verify_profile.py"):
-                        expected = ("--credential-directory --native-accounts " + "b" * 40 +
-                                    ":deploy/ai-dev-browser/" + probe).encode()
-                        self.assertEqual(files["checks/" + probe], hashlib.sha256(expected).hexdigest())
                 else:
                     self.assertTrue(set(browser.MAC_CHECKS).isdisjoint(files))
-                    self.assertFalse(any(name.startswith("checks/") for name in files))
+                    unit = (args.output / "sudo-owner-browser.service").read_text()
+                    self.assertNotIn("ALLOW_LOOPBACK_NAV", unit)
+                    self.assertNotIn("checks/", unit)
+                for probe in ("verify_control.py", "verify_profile.py"):
+                    expected = ("--credential-directory --native-accounts " + "b" * 40 +
+                                ":deploy/ai-dev-browser/" + probe).encode()
+                    self.assertEqual(files["checks/" + probe], hashlib.sha256(expected).hexdigest())
+                    self.assertEqual((args.output / "checks" / probe).read_bytes(), expected)
 
     def test_native_services_have_private_credentials_and_no_public_listener(self):
         root = "/opt/owner-browser"

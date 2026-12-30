@@ -406,8 +406,8 @@ the workload hit a limit. Size the service and parent for the intended
 concurrency. Use a unit drop-in for a site-specific setting.
 
 For a new native release, pin an Enterprise revision containing
-`deploy/ai-dev-browser/runtime-files.txt`. Staging reads the adapter list
-and every module from that same revision. The browser image uses that list too.
+`deploy/ai-dev-browser/runtime-files.txt`. Staging reads the adapter list, every module and the two
+`checks/` probes from that same revision. The browser image uses that list too.
 Install the adapter under the selected root, create its venv with
 the pinned ai-dev-browser revision and remote dependencies, and install
 Chrome (plus Xvfb on Linux). Reserve profiles and run for the private
@@ -429,3 +429,46 @@ takeover, all Agent operations including tabs and files must stop. A fresh
 observation of the actual page precedes return. A stale grant never regains
 control. Both HTTP actions and live frames must resolve to that same owner
 allocation. No generic worker fallback is allowed on a binding failure.
+
+### Verify a native Linux browser
+
+Use a disposable, offline systemd host with loopback, two test users, empty
+profiles and fresh test credentials. Stage the loopback unit with the default
+port. Install the adapter, checks and pinned SDK under the selected root and
+verify their release digests. Keep the production unit and profiles out of
+this test. The checks create real browser sessions and set synthetic cookies.
+
+Run the probes as the browser user in the unit's private temporary directory
+so the display check sees its X11 socket. For example, use a runtime-only
+drop-in under `/run/systemd/system/sudo-owner-browser.service.d/` in this
+fixture. Give the test client a separate mode 0400 copy of the disposable
+host token at `/run/test-reader/host-token`, readable only by the browser
+user. The worker continues to use systemd credentials. Use one new lowercase
+hex run ID of 8 to 32 characters for both starts.
+
+```ini
+[Service]
+Environment=AI_DEV_BROWSER_ALLOW_LOOPBACK_NAV=1
+Environment=PHASE=first RUN=0123456789abcdef
+Restart=no
+TimeoutStartSec=210
+ExecStartPost=:/bin/sh -ec ' \
+    AI_DEV_BROWSER_WORKER_HOST_TOKEN="$(cat /run/test-reader/host-token)"; \
+    export AI_DEV_BROWSER_WORKER_HOST_TOKEN; \
+    cd /opt/owner-browser; \
+    venv/bin/python3 -IB checks/verify_profile.py "$PHASE" "$RUN" --native-profiles "$PWD/profiles"; \
+    if test "$PHASE" = first; then \
+        venv/bin/python3 -IB checks/verify_control.py --check-display; \
+    fi'
+```
+
+Adjust the example install root if needed. Reload the unit definitions and
+start the test service. The first probe waits for readiness, opens two
+profiles, checks exclusive use and keeps B usable while A is under human
+control. The second probe checks a private display, frames, tabs, keyboard,
+files, return of control and revocation. Check the exit status and output.
+Stop the unit. Its runtime directory should disappear and both profiles
+should remain. Change only `PHASE` to `recreated`, reload and start again.
+Expect both logins in reverse order, a clean temporary session and rejected
+old handles. Stop the service and dispose of the test host. Keep loopback
+navigation disabled in every live deployment.
