@@ -391,6 +391,109 @@ void test('a stopped browser allocation cannot pair a retained profile with a ne
   assert.equal((await resumed.inspectStorage('alice')).pvc?.uid, data.metadata.uid)
 })
 
+for (const start of ['resolve', 'upgrade'] as const) {
+  for (const withBrowser of [true, false]) {
+    void test(`${start} refuses an orphaned browser volume even with browser enabled=${withBrowser}`, async t => {
+      const { kube, controller, issue } = setup(t)
+      const name = userPodName('alice')
+      await issue('alice')
+      const first = controller()
+      await first.resolve('alice')
+      await first.retire('alice')
+      const browser = kube.objects.get('pvc:' + browserResourceName(name))!
+      browser.status = { phase: 'Bound' }
+      browser.spec!.volumeName = 'saved-chrome'
+      const data = kube.objects.get('pvc:' + name)!
+      for (const kind of ['secret', 'service', 'pvc']) kube.objects.delete(kind + ':' + name)
+      const resumed = controller(withBrowser ? options : { ...options, browser: undefined })
+      const before = kube.writes.length
+      const invoke = () => start === 'resolve' ? resumed.resolve('alice')
+        : resumed.upgrade('alice', async () => assert.fail('must not drain an orphan'))
+      await assert.rejects(invoke, /Nexus allocation has lost its retained volume/)
+      assert.equal(kube.objects.get('pvc:' + browserResourceName(name)), browser)
+      assert(!kube.objects.has('pvc:' + name))
+      assert(!kube.objects.has('pod:' + name))
+      assert(kube.writes.slice(before).every(w => (w.manifest.metadata as { name: string }).name === name + '-upgrade'))
+      kube.objects.set('pvc:' + name, data)
+      await resumed.resolve('alice')
+      assert.equal((await resumed.inspectStorage('alice')).pvc?.uid, data.metadata.uid)
+    })
+  }
+}
+
+void test('a retained browser claim restored during configuration cannot join a new runtime', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  await issue('alice')
+  const seed = controller()
+  await seed.resolve('alice')
+  await seed.retire('alice')
+  const key = 'pvc:' + browserResourceName(name)
+  const browser = kube.objects.get(key)!
+  browser.status = { phase: 'Bound' }
+  kube.objects.delete(key)
+  for (const kind of ['secret', 'service', 'pvc']) kube.objects.delete(kind + ':' + name)
+  const next = controller({ ...options, configuration: async () => {
+    kube.objects.set(key, browser)
+    return {}
+  } })
+  await assert.rejects(next.resolve('alice'), /lost its retained volume/)
+  assert(!kube.objects.has('pvc:' + name))
+})
+
+void test('first upgrade can start on the two claims it prepares', async t => {
+  const { kube, controller, issue } = setup(t)
+  await issue('alice')
+  const service = controller()
+  await service.upgrade('alice', async previous => assert.equal(previous, undefined))
+  assert.equal(kube.writes.filter(w => w.kind === 'pvc').length, 2)
+  assert((await service.inspectStorage('alice')).pod?.uid)
+})
+
+void test('a profile bound during the first upgrade stops provisioning before the Nexus claim', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  await issue('alice')
+  const service = controller()
+  await assert.rejects(service.upgrade('alice', async () => {
+    const claim = kube.objects.get('pvc:' + browserResourceName(name))!
+    claim.status = { phase: 'Bound' }
+  }), /lost its retained volume/)
+  assert(!kube.objects.has('pvc:' + name))
+  assert(!kube.objects.has('pod:' + name))
+})
+
+void test('only a blank unbound profile can resume an interrupted first start', async t => {
+  const { kube, controller, issue } = setup(t)
+  const name = userPodName('alice')
+  await issue('alice')
+  const write = kube.resources.write
+  kube.resources.write = async (manifest, verb) => {
+    if (manifest.kind === 'PersistentVolumeClaim' && (manifest.metadata as { name: string }).name === name) {
+      throw new Error('interrupted before Nexus claim creation')
+    }
+    return write(manifest, verb)
+  }
+  await assert.rejects(controller().resolve('alice'), /interrupted before Nexus/)
+  kube.resources.write = write
+  const browser = kube.objects.get('pvc:' + browserResourceName(name))!
+  const spec = browser.spec!
+  delete browser.status
+  const next = controller()
+  await assert.rejects(next.resolve('alice'), /lost its retained volume/)
+  browser.status = { phase: 'Pending' }
+  for (const source of [{ volumeName: 'retained' }, { selector: { matchLabels: { restored: 'true' } } },
+    { dataSource: { name: 'snapshot' } }, { dataSourceRef: { name: 'clone' } }]) {
+    browser.spec = { ...spec, ...source }
+    await assert.rejects(next.resolve('alice'), /lost its retained volume/)
+    assert(!kube.objects.has('pvc:' + name))
+  }
+  browser.spec = spec
+  await next.resolve('alice')
+  assert.equal((await next.inspectStorage('alice')).browserPvc?.uid, browser.metadata.uid)
+  assert.equal(kube.writes.filter(w => w.kind === 'pvc').length, 2)
+})
+
 void test('a browser upgrade refuses to discard the live Pod if the Nexus PVC changes during drain', async t => {
   const { kube, controller, issue } = setup(t)
   const name = userPodName('alice')

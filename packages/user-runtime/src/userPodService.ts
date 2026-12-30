@@ -43,6 +43,7 @@ interface UpgradeAttempt {
   dataUid: string | undefined
   browser: BrowserResources | undefined
 }
+type BrowserStorage = 'initial' | 'attach' | 'retain'
 interface BrowserResources {
   volumeUid: string
   secretVersion: string
@@ -536,10 +537,10 @@ export class UserPodService {
       // provision a new claim. A missing retained claim needs reconciliation.
       const observed = pod?.spec ? checkPodStorage(name, pod.spec) : undefined
       const claim = userPodManifests(ownerId, this.options).claim
-      const controller = this.options.browser?.controller || observed === 'controller'
-      const browserResources = (this.options.browser || observed)
-        ? await this.ensureBrowser(ownerId, claim, { controller, retained: observed === undefined ? !!dataUid : !!observed })
-        : undefined
+      const mode = this.options.browser?.controller || observed === 'controller' ? 'controller'
+        : this.options.browser || observed ? 'local' : false
+      const storage = !dataUid ? 'initial' : observed === false ? 'attach' : 'retain'
+      const browserResources = await this.ensureBrowser(ownerId, claim, { mode, storage })
       const attempt: UpgradeAttempt = { dataUid, browser: browserResources }
       await drain(previous)
       if (pod) await this.assertUpgradePod(ownerId, pod)
@@ -556,7 +557,7 @@ export class UserPodService {
       }
       const verifyStorage = () => Promise.all([
         this.volumeUid(ownerId, name, dataUid),
-        browserResources && this.ensureBrowser(ownerId, claim, { controller, retained: true, expected: browserResources }),
+        browserResources && this.ensureBrowser(ownerId, claim, { mode, storage, expected: browserResources }),
       ])
       await verifyStorage()
       if (pod) {
@@ -807,7 +808,7 @@ export class UserPodService {
   }
 
   /** Both claims must remain the observed filesystems, even when their names are reused. */
-  private async volumeUid(ownerId: string, name: string, expected?: string): Promise<string | undefined> {
+  private async volumeUid(ownerId: string, name: string, expected?: string, initial = false): Promise<string | undefined> {
     const pvc = await this.readAllocationResource('pvc', name)
     if (expected && pvc?.metadata.uid !== expected) throw new Error('Retained volume identity changed')
     if (!pvc) return undefined
@@ -820,14 +821,27 @@ export class UserPodService {
         !Array.isArray(spec.accessModes) || spec.accessModes.length !== 1 || spec.accessModes[0] !== 'ReadWriteOnce') {
       throw new Error('Runtime requires its retained filesystem volume')
     }
+    // No Nexus claim exists on first start. Only a blank claim waiting for
+    // its first consumer can be left over from an interrupted bootstrap.
+    if (initial && (pvc.status?.phase !== 'Pending' || spec.volumeName || spec.selector ||
+        spec.dataSource || spec.dataSourceRef)) {
+      throw new Error('Nexus allocation has lost its retained volume')
+    }
     return metadata.uid
   }
 
   /** Revalidate the same resources before drain, removal and attachment, including rollback. */
   private async ensureBrowser(ownerId: string, claim: ReturnType<typeof userPodManifests>['claim'],
-    options: { controller: boolean; retained: boolean; expected?: BrowserResources }): Promise<BrowserResources> {
-    const { controller, expected } = options
+    options: { mode: ReturnType<typeof checkPodStorage>; storage: BrowserStorage; expected?: BrowserResources }): Promise<BrowserResources | undefined> {
+    const { mode, expected } = options
     const name = browserResourceName(claim.metadata.name)
+    const initial = options.storage === 'initial'
+    if (!mode) {
+      // A browserless first start must not adopt old profiles on a later upgrade.
+      if (initial) await this.volumeUid(ownerId, name, undefined, true)
+      return undefined
+    }
+    const controller = mode === 'controller'
     const read = async (kind: 'secret' | 'service') => {
       const object = await this.readAllocationResource(kind, name)
       if (object && (object.metadata.name !== name || object.metadata.namespace !== this.options.namespace ||
@@ -837,7 +851,7 @@ export class UserPodService {
       return object
     }
     const [secret, storage, existing] = await Promise.all([
-      read('secret'), this.volumeUid(ownerId, name, expected?.volumeUid), controller ? read('service') : undefined,
+      read('secret'), this.volumeUid(ownerId, name, expected?.volumeUid, initial), controller ? read('service') : undefined,
     ])
     if (!secret?.metadata.resourceVersion || !secret.metadata.uid) throw new Error('Browser requires distinct owner credentials')
     const secretVersion = secret.metadata.uid + '/' + secret.metadata.resourceVersion
@@ -858,7 +872,7 @@ export class UserPodService {
       serviceUid = service?.metadata.uid
     }
     if (!storage) {
-      if (options.retained) {
+      if (options.storage === 'retain') {
         throw new Error('Browser allocation has lost its retained volume')
       }
       try {
@@ -867,7 +881,7 @@ export class UserPodService {
         if (!(error instanceof Error) || !error.message.includes('AlreadyExists')) throw error
       }
     }
-    const volumeUid = storage ?? await this.volumeUid(ownerId, name)
+    const volumeUid = storage ?? await this.volumeUid(ownerId, name, undefined, initial)
     if (!volumeUid) throw new Error('Browser requires its retained filesystem volume')
     return { volumeUid, serviceUid, secretVersion }
   }
@@ -924,8 +938,8 @@ export class UserPodService {
     }
     const browser = checkPodStorage(name, manifests.pod.spec)
     if (existingPod?.spec && browser !== checkPodStorage(name, existingPod.spec)) throw new UserRuntimeUpdateRequiredError('runtime')
-    const browserResources = browser && await this.ensureBrowser(ownerId, manifests.claim, {
-      controller: browser === 'controller', retained: !!existingClaim, expected: attempt?.browser,
+    const browserResources = await this.ensureBrowser(ownerId, manifests.claim, {
+      mode: browser, storage: existingClaim ? 'retain' : 'initial', expected: attempt?.browser,
     })
     if (!existingClaim) await ensureCreated('pvc', manifests.claim)
     const dataUid = existingClaim ?? await this.volumeUid(ownerId, name)

@@ -333,10 +333,14 @@ changes, stop and reconcile storage before retrying. The controller cannot
 detect a same-name swap that predates its first observation. Verify both
 UIDs against the placement inventory before recovering a stopped environment.
 
-A stopped environment with a retained runtime Secret or Service still
-needs its original Nexus volume. Never attach stored browser profiles to
-a newly created Nexus volume during recovery. A retained local volume
-pins recovery to its node. Never adopt unknown temporary Chrome directories.
+When a Nexus claim is missing, check the browser claim even if the Pod,
+runtime Secret and Service are gone or the next release disables browsing.
+A bound profile needs its original Nexus volume. Restore the matching
+claim and verify both identities before retrying. A first start interrupted
+between claim creations can resume with a blank `Pending` browser claim
+under `WaitForFirstConsumer`. A named volume, selector, data source or
+unknown phase requires reconciliation. Local storage pins recovery to
+its node. Never adopt unknown temporary Chrome directories.
 
 The Pod network is shared. Enforce outbound
 policy and block raw debugging access from untrusted tasks before admission.
