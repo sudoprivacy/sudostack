@@ -143,7 +143,21 @@ try {
   try { await assert.rejects(probe.stat('/', ''), /DEADLINE_EXCEEDED|UNAVAILABLE|expired/) }
   finally { probe.close() }
   evidence.expiredServerRejectedFreshClient = true
-  upgraded = new UserPodService(options, undefined, ready)
+  // Fail one candidate after its native endpoint has actually authenticated.
+  // Readiness is also called on the old Pod before drain and again on rollback.
+  const rejected = new Error('Fixture rejected candidate readiness')
+  let rejectCandidate = false
+  upgraded = new UserPodService(options, undefined, async (config, subject, signal) => {
+    await ready(config, subject, signal)
+    if (!rejectCandidate) return
+    rejectCandidate = false
+    const candidate = await readK8sResource(base, 'pod', name)
+    assert(candidate?.metadata.uid)
+    evidence.rejectedPodUid = candidate.metadata.uid
+    await readNonce(config)
+    await checkBrowser('read')
+    throw rejected
+  })
   await assert.rejects(upgraded.resolve(owner), /valid projected identity/)
   await assert.rejects(upgraded.upgrade(owner, async () => assert.fail('unexpected drain')), /valid projected identity/)
   const unchanged = (await readK8sResource(base, 'secret', name))!
@@ -164,18 +178,41 @@ try {
   assert.notEqual(restored.subjectId, rotated.subjectId)
   evidence.explicitRecoveryRetainedBytes = true
   await checkBrowser('read')
+  const drain = async (previous?: UserRuntimeConnectionConfig) => {
+    assert(previous)
+    await readNonce(previous)
+    await checkBrowser('read')
+  }
+  const checkReplacement = async (config: UserRuntimeConnectionConfig) => {
+    const pod = await readK8sResource(base, 'pod', name)
+    assert(pod?.metadata.uid)
+    assert.equal((await readK8sResource(base, 'pvc', name))!.metadata.uid, initialVolume.metadata.uid)
+    await readNonce(config)
+    await checkBrowser('read')
+    return pod.metadata.uid
+  }
+  await assert.rejects(upgraded.upgrade(owner, async previous => {
+    await drain(previous)
+    assert.equal((await readK8sResource(base, 'pod', name))!.metadata.uid, recovered.metadata.uid)
+    rejectCandidate = true
+  }), error => error === rejected)
+  assert(evidence.rejectedPodUid)
+  // Discovery cannot silently create a new Pod when rollback did not restore one.
+  const rolledBack = await upgraded.find(owner)
+  assert(rolledBack)
+  const restoredUid = await checkReplacement(rolledBack)
+  assert.equal(new Set([recovered.metadata.uid, evidence.rejectedPodUid, restoredUid]).size, 3)
+  evidence.rollbackPodUid = restoredUid
   let drained = false
   const replacement = await upgraded.upgrade(owner, async previous => {
-    assert(previous)
-    assert.equal((await readK8sResource(base, 'pod', name))!.metadata.uid, recovered.metadata.uid)
-    await readNonce(previous)
+    assert.equal((await readK8sResource(base, 'pod', name))!.metadata.uid, restoredUid)
+    await drain(previous)
     drained = true
   })
   assert(drained)
-  assert.notEqual((await readK8sResource(base, 'pod', name))!.metadata.uid, recovered.metadata.uid)
-  assert.equal((await readK8sResource(base, 'pvc', name))!.metadata.uid, initialVolume.metadata.uid)
-  await readNonce(replacement)
-  await checkBrowser('read')
+  const replacementUid = await checkReplacement(replacement)
+  assert.notEqual(replacementUid, restoredUid)
+  evidence.upgradedPodUid = replacementUid
   if (options.browser) evidence.retainedBrowserVolumeAndBytes = true
   evidence.passed = true
   evidence.retainedVolumeAndBytes = true

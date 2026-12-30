@@ -146,8 +146,11 @@ model mount, `initialConfiguration` for the first start. The test reads
 the Nexus marker with a fresh caller after both live certificate rotation
 and a full revocation freshness window on the same Pod and volumes. It then stops renewal,
 waits for expiry and checks that authentication and automatic replacement
-fail. It reads the marker again after explicit retirement and recovery,
-and once more after a drained upgrade.
+fail. After explicit retirement and recovery, the fixture drains the Pod
+and rejects one replacement after authenticating its native endpoint.
+It verifies that rollback restores service on a distinct Pod with both
+markers intact when the browser is enabled. It then repeats the drained
+upgrade successfully and verifies the retained data again.
 
 With `options.browser` enabled, watch the output for
 `awaitingBrowserIdentity`. The site has 90 seconds to provision the
