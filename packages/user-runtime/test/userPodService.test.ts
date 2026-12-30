@@ -503,6 +503,58 @@ void test('concurrent requests recreate a lost owner Pod on the same PVC and con
   }
 })
 
+for (const timing of ['before', 'during'] as const) {
+  void test(`a Pod replaced ${timing} renewal retires the old timer without updating the Secret`, async t => {
+    const kube = platform()
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let issued = 0
+    const replace = () => { kube.objects.get('pod')!.metadata.uid = randomUUID() }
+    t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(() => {
+      if (++issued === 2 && timing === 'during') replace()
+    }))
+    const runtime = new UserPodService(options, kube.resources, async () => {})
+    t.after(() => runtime.close())
+    await runtime.resolve('alice')
+    const writes = kube.writes.length
+    if (timing === 'before') replace()
+    const advance = async () => {
+      t.mock.timers.tick(90_000)
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    await advance()
+    assert.equal(issued, timing === 'before' ? 1 : 2)
+    assert.equal(kube.writes.length, writes)
+    const reads = t.mock.method(kube.resources, 'read')
+    await advance()
+    assert.equal(reads.mock.callCount(), 0, 'the stale timer must stop polling')
+    await runtime.resolve('alice')
+    const reconnected = kube.writes.length
+    await advance()
+    assert.equal(kube.writes.length, reconnected + 1, 'the replacement renews independently')
+  })
+}
+
+void test('a transient issuer failure keeps the original Pod renewal schedule alive', async t => {
+  const kube = platform()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let issued = 0
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(() => {
+    if (++issued === 2) throw new Error('temporary issuer outage')
+  }))
+  const runtime = new UserPodService(options, kube.resources, async () => {})
+  t.after(() => runtime.close())
+  await runtime.resolve('alice')
+  const writes = kube.writes.length
+  t.mock.timers.tick(90_000)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(issued, 2)
+  assert.equal(kube.writes.length, writes)
+  t.mock.timers.tick(5_000)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(issued, 3)
+  assert.equal(kube.writes.length, writes + 1)
+})
+
 void test('an externally replaced Pod invalidates cached readiness without creating another Pod', async t => {
   const kube = platform()
   let verified = 0

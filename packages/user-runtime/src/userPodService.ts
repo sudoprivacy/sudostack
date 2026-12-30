@@ -104,7 +104,10 @@ function isReady(pod: K8sResource): boolean {
     pod.status.conditions?.some(condition => condition.type === 'Ready' && condition.status === 'True') === true
 }
 
+class RuntimeBindingChangedError extends Error {}
+
 interface UserPodConnection {
+  readonly active: boolean
   revision: ReturnType<typeof podRevision>
   config: UserRuntimeConnectionConfig
   podUid: string
@@ -394,7 +397,7 @@ export class UserPodService {
     const resource = await this.resources.read(kind, name)
     const allocation = resource?.metadata.annotations?.[ALLOCATION_ANNOTATION] ?? PRIMARY_ALLOCATION
     if (resource && allocation !== (this.options.allocationId ?? PRIMARY_ALLOCATION)) {
-      throw new Error('User runtime resource belongs to another allocation')
+      throw new RuntimeBindingChangedError('User runtime resource belongs to another allocation')
     }
     if (kind === 'pod' && resource?.spec) {
       checkPodStorage(name, resource.spec)
@@ -735,7 +738,7 @@ export class UserPodService {
     const cached = this.connections.get(ownerId)
     if (cached) {
       const connection = await cached
-      if (connection.podUid === pod.metadata.uid && isReady(pod) && matchesRevision(pod, connection.revision)) {
+      if (connection.active && connection.podUid === pod.metadata.uid && isReady(pod) && matchesRevision(pod, connection.revision)) {
         return connection.config
       }
     }
@@ -793,7 +796,7 @@ export class UserPodService {
     let connection = this.connections.get(ownerId)
     if (connection) {
       const existing = await connection
-      if (pod?.metadata.uid === existing.podUid && isReady(pod) && matchesRevision(pod, existing.revision)) {
+      if (existing.active && pod?.metadata.uid === existing.podUid && isReady(pod) && matchesRevision(pod, existing.revision)) {
         return existing
       }
       await existing.close()
@@ -899,7 +902,7 @@ export class UserPodService {
     const assertOwner = async (kind: string) => {
       const existing = await this.readAllocationResource(kind, name)
       if (existing && existing.metadata.annotations?.[OWNER_ANNOTATION] !== ownerId) {
-        throw new Error(`User Pod ${kind} belongs to another owner`)
+        throw new RuntimeBindingChangedError(`User Pod ${kind} belongs to another owner`)
       }
       return existing
     }
@@ -913,7 +916,18 @@ export class UserPodService {
     const existingPod = await assertOwner('pod')
     if (existingPod && (attempt || existingPod.metadata.deletionTimestamp)) throw new Error('User Pod identity changed during startup')
     if (existingPod && !existingPod.metadata.uid) throw new Error('Existing user Pod lacks an observed identity')
-    let projectionPodUid = existingPod?.metadata.uid
+    let uid = existingPod?.metadata.uid
+    const observedPod = async () => {
+      const pod = await assertOwner('pod')
+      if (!pod?.metadata.uid || (uid && pod.metadata.uid !== uid) || pod.metadata.deletionTimestamp) {
+        throw new RuntimeBindingChangedError('User Pod identity changed during startup or renewal')
+      }
+      // An ordinary concurrent resolve can join a Pod created by its peer.
+      // Pin its first observation through readiness and all later renewals.
+      uid ??= pod.metadata.uid
+      if (!matchesRevision(pod, revision)) throw new UserRuntimeUpdateRequiredError('runtime')
+      return pod
+    }
     if (existingPod && !matchesRevision(existingPod, revision)) {
       throw new UserRuntimeUpdateRequiredError('runtime')
     }
@@ -947,13 +961,15 @@ export class UserPodService {
     let updates = Promise.resolve()
     const refresh = (replacement?: Record<string, string> | ((current: Record<string, string>) => Record<string, string>)) => {
       const update = updates.catch(() => {}).then(async () => {
-        const observed = await assertOwner('secret')
+        const [observed] = await Promise.all([assertOwner('secret'), uid && observedPod()])
         const next = typeof replacement === 'function' ? replacement(configuration) : replacement ?? configuration
         const issuer = NexusZoneApiClient.withMtls(this.options.issuer.endpoint, this.options.issuer.tls)
         try {
-          const credential = await runtimeIdentity(issuer, ownerId, projectionPodUid, observed)
+          const credential = await runtimeIdentity(issuer, ownerId, uid, observed)
+          // Issuance can outlive the Pod. A same-name replacement may keep the same Secret.
+          if (uid) await observedPod()
           const values = { ...next, ...userRuntimeCredentialData(ownerId, credential) }
-          if (observed) await this.updateCredentialSecret(ownerId, observed, values, credential.caPem, projectionPodUid)
+          if (observed) await this.updateCredentialSecret(ownerId, observed, values, credential.caPem, uid)
           else await this.resources.write({ ...manifests.secret, stringData: values }, 'create')
           configuration = next
         } finally { issuer.close() }
@@ -968,23 +984,12 @@ export class UserPodService {
     ])
     await refresh()
     await verifyVolumes()
-    const created = await ensureCreated('pod', manifests.pod)
+    const created = existingPod ? undefined : await ensureCreated('pod', manifests.pod)
     if (attempt) {
       if (!created?.uid) throw new Error('Runtime replacement lacks a confirmed Pod creation')
       if (!previousPod) attempt.candidateUid = created.uid
     }
-    let uid = created?.uid ?? existingPod?.metadata.uid
-    const observedPod = async () => {
-      const pod = await assertOwner('pod')
-      if (!pod?.metadata.uid || (uid && pod.metadata.uid !== uid) || pod.metadata.deletionTimestamp) {
-        throw new Error('User Pod identity changed during startup')
-      }
-      // An ordinary concurrent resolve can join a Pod created by its peer.
-      // Pin its first observation for the remainder of this readiness check.
-      uid ??= pod.metadata.uid
-      if (!matchesRevision(pod, revision)) throw new UserRuntimeUpdateRequiredError('runtime')
-      return pod
-    }
+    uid ??= created?.uid
     const deadline = Date.now() + 90_000
     let readyPod: K8sResource
     while (true) {
@@ -1013,7 +1018,6 @@ export class UserPodService {
         build.nexusVersion !== expected.cohost.nexusVersion || build.pluginAbi !== expected.cohost.pluginAbi ||
         observed.binaryDigest !== expected.cohost.binaryDigest) throw new Error('Running user runtime differs from the verified release manifest')
     }
-    projectionPodUid = readyPod.metadata.uid
     await this.ready(config, ownerId, this.lifecycle.signal)
     const [published] = await Promise.all([observedPod(), verifyVolumes()])
     if (!isReady(published)) {
@@ -1024,7 +1028,11 @@ export class UserPodService {
     const renew = async () => {
       if (!isActive || this.lifecycle.signal.aborted) return
       let retryMs = 90_000
-      try { await refresh() } catch {
+      try { await refresh() } catch (error) {
+        if (error instanceof RuntimeBindingChangedError || error instanceof UserRuntimeUpdateRequiredError) {
+          isActive = false
+          return
+        }
         retryMs = 5_000
         process.stderr.write('[UserPodService] runtime credential renewal failed; retrying in five seconds\n')
       }
@@ -1033,6 +1041,7 @@ export class UserPodService {
     timer = setTimeout(() => { void renew() }, 90_000)
     timer.unref()
     return {
+      get active() { return isActive },
       revision, podUid: readyPod.metadata.uid!,
       configure: async (next) => {
         if (!isActive || this.lifecycle.signal.aborted) throw new Error('User Pod connection is closed')
