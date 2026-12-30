@@ -27,7 +27,8 @@ export function runtimeCredential(ownerId: string, isExpired = false, dnsName = 
   subjectId: string = `session-${randomUUID()}`): SessionCredential {
   const certificate = forge.pki.createCertificate()
   certificate.publicKey = leafKeys.publicKey
-  certificate.serialNumber = randomUUID().replaceAll('-', '')
+  // A positive nonzero first byte keeps the DER INTEGER minimal for every UUID.
+  certificate.serialNumber = '01' + randomUUID().replaceAll('-', '')
   certificate.validity.notBefore = new Date(Date.now() - (isExpired ? 600_000 : 1000))
   certificate.validity.notAfter = new Date(Date.now() + (isExpired ? -300_000 : 299_000))
   certificate.setSubject([{ name: 'commonName', value: subjectId }])
