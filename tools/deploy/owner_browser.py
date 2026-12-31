@@ -118,7 +118,11 @@ WantedBy=multi-user.target
 """.encode()
 
 
-MAC_CHECKS = ("verify_macos_browser.py", "qualify_macos_browser.py")
+SITE_CHECKS = {
+    "macos": ("verify_macos_browser.py", "qualify_macos_browser.py"),
+    "kubernetes": ("qualify_kubernetes_browser.py",),
+    "linux": (),
+}
 
 
 def verify_site_revision(revision, target):
@@ -128,8 +132,7 @@ def verify_site_revision(revision, target):
         raise ValueError("Pin a SudoStack commit in the site profile")
     repo = Path(__file__).resolve().parents[2]
     sources = ["tools/deploy/owner_browser.py"]
-    if target == "macos":
-        sources.extend("tools/deploy/" + check for check in MAC_CHECKS)
+    sources.extend("tools/deploy/" + check for check in SITE_CHECKS[target])
     if target == "kubernetes":
         sources += ["packages/user-runtime/" + part for part in
                     ("src", "package.json", "package-lock.json", "tsconfig.json")]
@@ -197,17 +200,20 @@ def stage(args):
                                         args.revision, "ai-dev-browser"], text=True)
         if not re.fullmatch(r"160000 commit [0-9a-f]{40}\tai-dev-browser\n?", link):
             raise ValueError("Missing pinned ai-dev-browser source")
-        if args.target == "macos":
-            for check in MAC_CHECKS:
-                files[check] = subprocess.check_output([
-                    "git", "-C", str(Path(__file__).resolve().parents[2]), "show",
-                    stack + ":tools/deploy/" + check,
-                ])
-        for probe in ("verify_control.py", "verify_profile.py"):
-            files["checks/" + probe] = source(probe)
         files["native.json"] = encoded({"account": args.account, "engineAccount": args.engine_account,
                                         "root": args.root,
                                         "aiDevBrowser": link.split()[2]})
+    checks = {}
+    for check in SITE_CHECKS[args.target]:
+        checks[check] = subprocess.check_output([
+            "git", "-C", str(Path(__file__).resolve().parents[2]), "show",
+            stack + ":tools/deploy/" + check,
+        ])
+    for probe in ("verify_control.py", "verify_profile.py"):
+        checks["checks/" + probe] = source(probe)
+    if any(not data.strip() for data in checks.values()):
+        raise ValueError("Empty browser qualification probe")
+    files.update(checks)
     files["release.json"] = encoded({"sudostack": stack, "enterprise": args.revision, "placement": args.target,
                                      "sha256": {path: hashlib.sha256(data).hexdigest()
                                                 for path, data in files.items()}})

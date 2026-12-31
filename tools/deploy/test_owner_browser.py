@@ -25,7 +25,8 @@ class OwnerBrowserTest(unittest.TestCase):
             runtime = repo / "packages/user-runtime/src/browserSidecar.ts"
             verifier = tool.with_name("verify_macos_browser.py")
             qualifier = tool.with_name("qualify_macos_browser.py")
-            for file in (tool, runtime, verifier, qualifier):
+            kube = tool.with_name("qualify_kubernetes_browser.py")
+            for file in (tool, runtime, verifier, qualifier, kube):
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text("initial")
 
@@ -42,6 +43,11 @@ class OwnerBrowserTest(unittest.TestCase):
                     with self.subTest(value=value), self.assertRaisesRegex(ValueError, "SudoStack"):
                         browser.verify_site_revision(value, "linux")
                 (repo / "unrelated").write_text("ignored")
+                kube.write_text("unreleased probe")
+                with self.assertRaisesRegex(ValueError, "SudoStack"):
+                    browser.verify_site_revision(revision, "kubernetes")
+                self.assertEqual(browser.verify_site_revision(revision, "macos"), revision)
+                kube.write_text("initial")
                 runtime.write_text("runtime change")
                 self.assertEqual(browser.verify_site_revision(revision, "macos"), revision)
                 with self.assertRaisesRegex(ValueError, "SudoStack"):
@@ -114,7 +120,7 @@ class OwnerBrowserTest(unittest.TestCase):
             manifest = b"container_serve.py\nengine_browser.py\nnew_module.py\n"
 
             def pinned(command, **kwargs):
-                if command[-1] in {"c" * 40 + ":tools/deploy/" + f for f in browser.MAC_CHECKS}:
+                if command[-1] in {"c" * 40 + ":tools/deploy/" + f for f in browser.SITE_CHECKS["macos"]}:
                     return b"pinned native check"
                 if "ls-tree" in command:
                     self.assertEqual(command[-2], "b" * 40)
@@ -154,10 +160,10 @@ class OwnerBrowserTest(unittest.TestCase):
                     self.assertEqual(files[name], hashlib.sha256((args.output / name).read_bytes()).hexdigest())
                 self.assertNotIn("credentials", files)
                 if target == "macos":
-                    for check in browser.MAC_CHECKS:
+                    for check in browser.SITE_CHECKS["macos"]:
                         self.assertEqual(files[check], hashlib.sha256(b"pinned native check").hexdigest())
                 else:
-                    self.assertTrue(set(browser.MAC_CHECKS).isdisjoint(files))
+                    self.assertTrue(set(browser.SITE_CHECKS["macos"]).isdisjoint(files))
                     unit = (args.output / "sudo-owner-browser.service").read_text()
                     self.assertNotIn("ALLOW_LOOPBACK_NAV", unit)
                     self.assertNotIn("checks/", unit)
@@ -241,22 +247,37 @@ class OwnerBrowserTest(unittest.TestCase):
                     browser.stage(args)
                 self.assertFalse(args.output.exists())
 
-            def source(command):
-                if command[-1].endswith("/container_serve.py"):
-                    return b"AI_DEV_BROWSER_CONTROLLER_POD_IP"
-                return b'{"defaultAction":"SCMP_ACT_ERRNO"}'
+            qualifier = "qualify_kubernetes_browser.py"
+            scripts = {qualifier: b"stack probe", "checks/verify_profile.py": b"profile",
+                       "checks/verify_control.py": b"control"}
+            pinned = {args.revision + ":deploy/ai-dev-browser/" + Path(key).name: value
+                      for key, value in scripts.items() if key.startswith("checks/")}
+            pinned["c" * 40 + ":tools/deploy/" + qualifier] = scripts[qualifier]
+            pinned[args.revision + ":deploy/ai-dev-browser/container_serve.py"] = b"AI_DEV_BROWSER_CONTROLLER_POD_IP"
+            pinned[args.revision + ":deploy/ai-dev-browser/seccomp-chrome.json"] = b'{"defaultAction":"SCMP_ACT_ERRNO"}'
 
-            with patch("subprocess.check_output", side_effect=source) as run:
+            def check_payload():
+                hashes = json.loads((args.output / "release.json").read_bytes())["sha256"]
+                self.assertEqual(set(hashes), {"user-runtime.json", "browser.json", *scripts})
+                for key, expected in scripts.items():
+                    self.assertEqual((args.output / key).read_bytes(), expected)
+                    self.assertEqual(hashes[key], hashlib.sha256(expected).hexdigest())
+
+            with patch("subprocess.check_output", side_effect=lambda command: pinned[command[-1]]):
+                with patch.dict(pinned, {args.revision + ":deploy/ai-dev-browser/verify_profile.py": b""}):
+                    with self.assertRaisesRegex(ValueError, "probe"):
+                        browser.stage(args)
+                    self.assertFalse(args.output.exists())
                 browser.stage(args)
+                check_payload()
                 self.assertTrue(json.loads((args.output / "user-runtime.json").read_text())["browser"]["controller"])
-                self.assertEqual(run.call_args.args[0][-1], args.revision + ":deploy/ai-dev-browser/seccomp-chrome.json")
-                self.assertEqual(set(p.name for p in args.output.iterdir()), {"user-runtime.json", "browser.json", "release.json"})
                 with self.assertRaises(FileExistsError):
                     browser.stage(args)
                 args.output = root / "direct"
                 args.crl_config_map = None
                 args.crl_endpoint = "10.42.0.1:7801"
                 browser.stage(args)
+                check_payload()
                 fragment = json.loads((args.output / "user-runtime.json").read_text())
                 self.assertEqual(fragment["revocationEndpoint"], args.crl_endpoint)
                 self.assertNotIn("revocationConfigMap", fragment)

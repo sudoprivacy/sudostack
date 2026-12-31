@@ -384,6 +384,42 @@ shared process namespaces and [debug containers targeting the worker](https://ku
 Restrict Pod mutation and debug access in cluster policy as well. Discovery
 only verifies the observed Pod when the controller checks it.
 
+### Qualify a disposable Kubernetes browser
+
+Use a fresh, isolated test allocation with synthetic identities, two new
+claims, denied external egress and no other work. Only this fixture sets
+`AI_DEV_BROWSER_ALLOW_LOOPBACK_NAV=1` in the worker. Never add the flag to
+a live allocation. Verify the candidate against the approved release before
+running its code. The Kubernetes bundle includes the same Enterprise
+control and profile probes as the native bundles.
+
+With the controller's admission checks complete, run the bundled qualifier
+from a trusted workstation with Python 3 and kubectl. It needs access to
+get the test Pod and its claims and to exec in that Pod. Use a stable Pod
+name. Save the first receipt outside the candidate directory.
+
+```sh
+python3 -IB "$CANDIDATE/qualify_kubernetes_browser.py" --context "$CONTEXT" \
+  --namespace "$TEST_NAMESPACE" --pod "$POD" > first.json
+```
+
+After success, drain the test environment and replace its Pod through the
+allocation controller, keeping both claims. Wait for readiness, then run
+
+```sh
+python3 -IB "$CANDIDATE/qualify_kubernetes_browser.py" --context "$CONTEXT" \
+  --namespace "$TEST_NAMESPACE" --pod "$POD" --after first.json > recreated.json
+```
+
+The first pass checks display isolation, browser control, takeover,
+handback and revocation, then seeds two synthetic profiles. The second
+reuses their marker and requires a new Pod UID with the same release and
+claim UIDs. Both passes reject container changes during the check. Only
+the test probes start Chrome. The qualifier never replaces resources or
+reads Secrets. Test controller ingress and mTLS separately.
+
+### Stage a native browser
+
 For a native target the same staging command emits an auditable launchd
 LaunchAgent for the browser user's Aqua session on macOS, or a systemd unit
 for Linux. Set `--account` to the browser service user and `--engine-account`
