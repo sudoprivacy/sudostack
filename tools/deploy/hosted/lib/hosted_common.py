@@ -27,8 +27,11 @@ ACTIONS = (
     "authorize",
     "docker-install",
     "mosswork-install",
+    "mosswork-adopt",
+    "mosswork-upgrade",
     "job-status",
     "mosswork-configure",
+    "console-configure",
     "healthcheck",
     "receipts",
 )

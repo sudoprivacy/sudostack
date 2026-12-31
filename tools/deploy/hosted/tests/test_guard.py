@@ -35,7 +35,7 @@ class GuardTest(unittest.TestCase):
                     "actions/ops status; rm -rf /", "actions/ops status && id", "actions/ops status | sh",
                     "actions/ops $(id)", "actions/ops `id`", "actions/ops status > /tmp/x",
                     "actions/ops rm-everything", "../actions/ops status", "/tmp/actions/ops status",
-                    "actions/ops status\nid", "bash actions/ops status", ""):
+                    "actions/ops status\nid", "bash actions/ops status", "actions/ops mosswork-admin-password", ""):
             self.assertIsNotNone(self.bash(cmd), cmd)
 
     def test_tool_input_json_string(self):
