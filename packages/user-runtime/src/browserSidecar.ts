@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
+import { checkRuntimeData, runtimeDataMount, storageReferences } from './runtimeData.js'
 import { controllerMount, controllerVolume, podAddress } from './browserController.js'
 import { z } from 'zod'
 import type { K8sResource } from './k8sResources.js'
@@ -99,8 +100,7 @@ const containers = z.array(z.object({
     fieldRef: z.object({ fieldPath: z.string() }).optional(),
   }).optional() })).optional(),
   envFrom: z.array(z.object({ secretRef: z.object({ name: z.string() }).optional() })).optional(),
-  volumeMounts: z.array(z.object({ name: z.string(), mountPath: z.string(), readOnly: z.boolean().optional(),
-    subPath: z.string().optional(), subPathExpr: z.string().optional() })).optional(),
+  ...storageReferences,
 }))
 
 // The admitted Pod can differ from the submitted manifest. Inspect references
@@ -122,13 +122,16 @@ function checkWorkerTokens(resource: string, worker: z.infer<typeof containers>[
 export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spec']>): false | 'local' | 'controller' {
   const volumes = attachments.parse(spec.volumes)
   const claims = volumes.filter(v => v.persistentVolumeClaim)
-  const data = claims.find(v => v.name === 'data')?.persistentVolumeClaim
+  const data = claims.find(v => v.name === runtimeDataMount.name)?.persistentVolumeClaim
   const browser = claims.find(v => v.name === profiles)?.persistentVolumeClaim
   if (data?.claimName !== name || data.readOnly || claims.length !== (browser ? 2 : 1)) {
     throw new Error('User runtime data volume does not belong to this allocation')
   }
   const regular = containers.parse(spec.containers ?? [])
-  const all = [...regular, ...containers.parse(spec.initContainers ?? []), ...containers.parse(spec.ephemeralContainers ?? [])]
+  const init = containers.parse(spec.initContainers ?? [])
+  const ephemeral = containers.parse(spec.ephemeralContainers ?? [])
+  checkRuntimeData(regular, init, ephemeral)
+  const all = [...regular, ...init, ...ephemeral]
   const sidecar = regular.find(c => c.name === browserWorkerName)
   const resource = browserResourceName(name)
   const tls = volumes.filter(v => v.name === controllerMount.name)

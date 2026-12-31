@@ -170,6 +170,66 @@ void test('discovery rejects relabeled, missing and multiply mounted browser vol
   await assert.rejects(service.inspectStorage('alice'), /Browser volume/)
 })
 
+void test('the retained Nexus volume is writable only at the cohost and setup roots', async t => {
+  const { kube, controller, issue } = setup(t)
+  await issue('alice')
+  await controller().resolve('alice')
+  const name = userPodName('alice')
+  const spec = kube.objects.get('pod:' + name)!.spec!
+  const expected = { name: 'data', mountPath: '/data' }
+  const mounted = (mounts: object[], group = 'containers') => {
+    const current = spec[group] as Array<{ name: string }>
+    return { ...spec, [group]: [{ ...current[0], volumeMounts: mounts }, ...current.slice(1)] }
+  }
+  const unrelated = { name: 'home', mountPath: '/data-backup' }
+  assert.equal(checkPodStorage(name, mounted([{ ...expected, readOnly: false }, unrelated])), 'local')
+  for (const group of ['containers', 'initContainers']) {
+    for (const mounts of [[], [{ ...expected, readOnly: true }], [{ ...expected, mountPath: '/other' }],
+      [{ ...expected, subPath: 'other' }], [{ ...expected, subPathExpr: '$(OTHER)' }],
+      [expected, { ...expected, mountPath: '/copy' }], [expected, { name: 'home', mountPath: '/data//nexus' }]]) {
+      assert.throws(() => checkPodStorage(name, mounted(mounts, group)), /Nexus data mount/)
+    }
+  }
+  for (const group of ['containers', 'initContainers', 'ephemeralContainers']) {
+    const others = (spec[group] as object[] | undefined) ?? []
+    const reader = { name: 'unrelated', volumeMounts: [{ ...expected, readOnly: true }] }
+    assert.throws(() => checkPodStorage(name, { ...spec, [group]: [...others, reader] }), /Nexus data mount/)
+  }
+  const init = spec.initContainers as object[]
+  assert.throws(() => checkPodStorage(name, { ...spec, initContainers: [{ ...init[0], restartPolicy: 'Always' }] }),
+    /Nexus data mount/)
+})
+
+void test('mount drift blocks cached and cold connections and upgrade before drain', async t => {
+  const { kube, controller, issue } = setup(t)
+  await issue('alice')
+  const service = controller()
+  await service.resolve('alice')
+  const pod = kube.objects.get('pod:' + userPodName('alice'))!
+  const runtime = (pod.spec!.containers as Array<{ volumeMounts: object[] }>)[0]!
+  runtime.volumeMounts.push({ name: 'home', mountPath: '/data/files' })
+  const writes = kube.writes.length
+  for (const client of [service, controller()]) {
+    await assert.rejects(client.resolve('alice'), /Nexus data mount/)
+    await assert.rejects(client.inspectStorage('alice'), /Nexus data mount/)
+  }
+  assert.equal(kube.writes.length, writes)
+  await assert.rejects(service.upgrade('alice', async () => assert.fail('cannot drain this Pod')), /Nexus data mount/)
+  assert.equal(kube.objects.get('pod:' + userPodName('alice')), pod)
+})
+
+void test('a mount lost before the authenticated readiness check returns cannot be published', async t => {
+  const { kube, issue } = setup(t)
+  await issue('alice')
+  const service = new UserPodService(options, kube.resources, async () => {
+    const pod = kube.objects.get('pod:' + userPodName('alice'))!
+    const containers = pod.spec!.containers as Array<{ volumeMounts: object[] }>
+    containers[0]!.volumeMounts = []
+  })
+  t.after(() => service.close())
+  await assert.rejects(service.resolve('alice'), /Nexus data mount/)
+})
+
 void test('discovery fences private display sockets, shared memory and process handles', async t => {
   const { kube, controller, issue } = setup(t)
   await issue('alice')

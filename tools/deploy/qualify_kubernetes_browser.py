@@ -10,6 +10,7 @@ import subprocess
 
 
 WORKER = "ai-dev-browser-worker"
+MOUNTS = {"runtime": ("data", "/data"), WORKER: ("browser-profiles", "/var/lib/adb-profiles")}
 
 
 def snapshot(get, pod, placement):
@@ -17,24 +18,34 @@ def snapshot(get, pod, placement):
     spec, meta = obj["spec"], obj["metadata"]
     containers = {c["name"]: c for c in spec["containers"]}
     status = {c["name"]: c for c in obj["status"].get("containerStatuses", [])}
-    if (meta.get("deletionTimestamp") or spec.get("runtimeClassName") != placement["runtimeClassName"]
-            or set(containers) != {"runtime", WORKER} or status.keys() != containers.keys()
-            or not all(c["ready"] for c in status.values())):
+    if (not meta.get("uid") or meta.get("deletionTimestamp") or spec.get("runtimeClassName") != placement["runtimeClassName"]
+            or set(containers) != MOUNTS.keys() or status.keys() != containers.keys()
+            or not all(c["ready"] and c.get("containerID") for c in status.values())):
         raise ValueError("Expected a ready runtime and browser sidecar on the staged runtime class")
     worker = containers[WORKER]
     opt_in = [e.get("value") for e in worker["env"] if e["name"] == "AI_DEV_BROWSER_ALLOW_LOOPBACK_NAV"]
     if opt_in != ["1"] or worker["image"] != placement["browser"]["image"]:
         raise ValueError("Expected a disposable loopback fixture with the staged browser image")
+    # Verify the two application roots before executing any probe. The
+    # controller checks the full admission policy, including setup and debug.
+    volumes = {v["name"]: v["persistentVolumeClaim"] for v in spec["volumes"] if "persistentVolumeClaim" in v}
+    if volumes.keys() != {name for name, _ in MOUNTS.values()}:
+        raise ValueError("Expected only Nexus and browser claims")
     claims = {}
-    for volume in spec["volumes"]:
-        if volume["name"] in ("data", "browser-profiles"):
-            claim = get("pvc", volume["persistentVolumeClaim"]["claimName"])
-            if (claim["metadata"].get("deletionTimestamp") or claim["status"]["phase"] != "Bound"
-                    or claim["spec"]["storageClassName"] != placement["storageClass"]):
-                raise ValueError("Expected bound claims on the staged storage class")
-            claims[volume["name"]] = claim["metadata"]["uid"]
-    if len(set(claims.values())) != 2:
-        raise ValueError("Expected separate Nexus and browser claims")
+    for role, (name, path) in MOUNTS.items():
+        mounts = [m for m in containers[role].get("volumeMounts", []) if m["name"] in volumes]
+        if (len(mounts) != 1 or mounts[0]["name"] != name or mounts[0]["mountPath"] != path
+                or any(mounts[0].get(key) for key in ("readOnly", "subPath", "subPathExpr"))
+                or volumes[name].get("readOnly")):
+            raise ValueError("Expected separate writable Nexus and browser mounts")
+        claim = get("pvc", volumes[name]["claimName"])
+        uid, volume = claim["metadata"].get("uid"), claim["spec"].get("volumeName")
+        if (not uid or not volume or claim["metadata"].get("deletionTimestamp") or claim["status"]["phase"] != "Bound"
+                or claim["spec"]["storageClassName"] != placement["storageClass"]):
+            raise ValueError("Expected bound claims on the staged storage class")
+        claims[name] = {"uid": uid, "volumeName": volume}
+    if any(len({c[key] for c in claims.values()}) != len(claims) for key in ("uid", "volumeName")):
+        raise ValueError("Expected separate Nexus and browser claims and volumes")
     return meta["uid"], claims, {name: c["containerID"] for name, c in status.items()}
 
 

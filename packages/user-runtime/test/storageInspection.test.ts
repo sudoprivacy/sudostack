@@ -13,7 +13,10 @@ function resource(kind: 'pvc' | 'pod', allocation = 'primary'): K8sResource {
   const name = userPodName('alice', allocation)
   return { metadata: { name, namespace: options.namespace, uid: `${kind}-original`, resourceVersion: '12',
     annotations: { 'moss.sudo.dev/runtime-owner': 'alice', 'moss.sudo.dev/runtime-allocation': allocation } },
-  ...(kind === 'pod' ? { spec: { volumes: [{ name: 'data', persistentVolumeClaim: { claimName: name } }] } } : {}) }
+  ...(kind === 'pod' ? { spec: {
+    containers: [{ name: 'runtime', volumeMounts: [{ name: 'data', mountPath: '/data' }] }],
+    volumes: [{ name: 'data', persistentVolumeClaim: { claimName: name } }],
+  } } : {}) }
 }
 
 void test('storage inspection reads only PVC and Pod, preserves distinct incarnations and observes replacements', async t => {

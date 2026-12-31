@@ -289,7 +289,7 @@ publishes only port 8443. A worker restart drops all live leases.
 
 | Authority | Storage and lifetime |
 | --- | --- |
-| Nexus | Only the runtime and its setup container mount the Nexus volume. |
+| Nexus | Only the runtime and its one-shot configuration container mount the full Nexus volume at `/data`. The mount must be writable, without a subpath or an overlapping mount. |
 | Browser | Only the browser container mounts the retained ReadWriteOnce volume. Its claim uses the Nexus StorageClass and the name `browserResourceName(userPodName(ownerId, allocationId))`. |
 | Agent | The browser service derives a profile within that volume from the verified tenant, owner, Agent and environment when the owner opts in. Session IDs never select saved profiles. |
 | Session | One exclusive, revocable controller. Viewer state, temporary uploads, authorization, frames and pressed keys expire with the session. Closing a viewer keeps human control paused. |
@@ -413,8 +413,9 @@ python3 -IB "$CANDIDATE/qualify_kubernetes_browser.py" --context "$CONTEXT" \
 
 The first pass checks display isolation, browser control, takeover,
 handback and revocation, then seeds two synthetic profiles. The second
-reuses their marker and requires a new Pod UID with the same release and
-claim UIDs. Both passes reject container changes during the check. Only
+reuses their marker and requires a new Pod UID with the same release,
+claim UIDs and bound volume names. Both passes verify the two application
+mounts before probing and reject container changes during the check. Only
 the test probes start Chrome. The qualifier never replaces resources or
 reads Secrets. Test controller ingress and mTLS separately.
 

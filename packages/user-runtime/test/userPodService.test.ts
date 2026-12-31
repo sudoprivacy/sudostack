@@ -534,6 +534,25 @@ for (const timing of ['before', 'during'] as const) {
   })
 }
 
+void test('disallowed mount sharing retires the existing credential renewal without retrying', async t => {
+  const kube = platform()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
+  const service = new UserPodService(options, kube.resources, async () => {})
+  t.after(() => service.close())
+  await service.resolve('alice')
+  const writes = kube.writes.length
+  const pod = kube.objects.get('pod')!
+  pod.spec!.ephemeralContainers = [{ name: 'extra', volumeMounts: [{ name: 'data', mountPath: '/copy' }] }]
+  t.mock.timers.tick(90_000)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(kube.writes.length, writes)
+  const reads = t.mock.method(kube.resources, 'read')
+  t.mock.timers.tick(90_000)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(reads.mock.callCount(), 0)
+})
+
 void test('a transient issuer failure keeps the original Pod renewal schedule alive', async t => {
   const kube = platform()
   t.mock.timers.enable({ apis: ['setTimeout'] })

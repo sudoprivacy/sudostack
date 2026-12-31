@@ -1,3 +1,4 @@
+import { runtimeDataMount, setupContainerName } from './runtimeData.js'
 import { checkControllerIdentity, checkControllerService, controllerService } from './browserController.js'
 import { BrowserSidecarSchema, browserWorkerName, browserResourceName, browserSidecar, checkBrowserTokens, checkPodStorage, type BrowserSidecar } from './browserSidecar.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -33,7 +34,7 @@ const OWNER_ANNOTATION = 'moss.sudo.dev/runtime-owner'
 const ALLOCATION_ANNOTATION = 'moss.sudo.dev/runtime-allocation'
 const SPEC_ANNOTATION = 'moss.sudo.dev/runtime-spec'
 const APP_LABEL = 'moss-user-runtime'
-const DATA_ROOT = '/data'
+const DATA_ROOT = runtimeDataMount.mountPath
 const RUNTIME_PORT = 8443
 const CREDENTIAL_VALIDITY_SECS = 300
 
@@ -243,7 +244,7 @@ function userPodManifests(ownerId: string, options: UserPodOptions) {
     resources: { requests: { cpu: '100m', memory: '128Mi' },
       limits: { cpu: options.cpuLimit ?? '2', memory: options.memoryLimit ?? '4Gi' } },
     securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] } },
-    volumeMounts: [{ name: 'data', mountPath: DATA_ROOT }, { name: 'home', mountPath: '/home/agent' },
+    volumeMounts: [{ ...runtimeDataMount }, { name: 'home', mountPath: '/home/agent' },
       { name: 'credentials', mountPath: '/runtime-identity', readOnly: true },
       { name: 'configuration', mountPath: '/runtime-config', readOnly: true },
       ...(options.revocationConfigMap ? [{ name: 'revocation', mountPath: '/runtime-revocation', readOnly: true }] : [])],
@@ -271,16 +272,16 @@ function userPodManifests(ownerId: string, options: UserPodOptions) {
       volumeMounts: [{ name: 'analyzer-relay', mountPath: '/relay', readOnly: true },
         { name: 'analyzer-relay-tmp', mountPath: '/tmp' }],
     }] : [])],
-    initContainers: [{ name: 'configuration', image: options.image,
+    initContainers: [{ name: setupContainerName, image: options.image,
       imagePullPolicy: options.imagePullPolicy ?? 'IfNotPresent',
       command: ['sh', '-ec',
         'mkdir -p /data/scode /data/files; if [ -e /data/scode/sudocode.json ] || [ -L /data/scode/sudocode.json ]; then test "$(readlink /data/scode/sudocode.json)" = /runtime-config/sudocode.json; else ln -s /runtime-config/sudocode.json /data/scode/sudocode.json; fi'],
       securityContext: container.securityContext,
-      volumeMounts: [{ name: 'data', mountPath: DATA_ROOT },
+      volumeMounts: [{ ...runtimeDataMount },
         { name: 'configuration', mountPath: '/runtime-config', readOnly: true }],
     }],
     imagePullSecrets: (options.imagePullSecrets ?? []).map(name => ({ name })),
-    volumes: [{ name: 'data', persistentVolumeClaim: { claimName: name } },
+    volumes: [{ name: runtimeDataMount.name, persistentVolumeClaim: { claimName: name } },
       ...(browser?.volumes ?? []),
       ...(options.revocationConfigMap ? [{ name: 'revocation', configMap: { name: options.revocationConfigMap,
         items: [{ key: 'revocation.pem', path: 'revocation.pem' }] } }] : []),
@@ -399,8 +400,16 @@ export class UserPodService {
     if (resource && allocation !== (this.options.allocationId ?? PRIMARY_ALLOCATION)) {
       throw new RuntimeBindingChangedError('User runtime resource belongs to another allocation')
     }
-    if (kind === 'pod' && resource?.spec) {
-      checkPodStorage(name, resource.spec)
+    if (kind === 'pod' && resource) {
+      const owner = resource.metadata.annotations?.[OWNER_ANNOTATION]
+      if (!owner || name !== userPodName(owner, allocation)) throw new RuntimeBindingChangedError('User Pod belongs to another owner')
+      if (!resource.spec) throw new RuntimeBindingChangedError('User Pod data volume is unavailable')
+      try {
+        checkPodStorage(name, resource.spec)
+      } catch (cause) {
+        // A different storage binding cannot be repaired by retrying credential issuance.
+        throw new RuntimeBindingChangedError(cause instanceof Error ? cause.message : 'Invalid Pod storage', { cause })
+      }
     }
     return resource
   }
@@ -438,7 +447,6 @@ export class UserPodService {
       if (metadata.name !== resourceName || metadata.namespace !== this.options.namespace) {
         throw new Error('User runtime storage resource differs from the requested location')
       }
-      if (kind === 'pod' && !resource.spec) throw new Error('User Pod data volume is unavailable')
       return { name: metadata.name, uid: metadata.uid, resourceVersion: metadata.resourceVersion,
         deletionTimestamp: metadata.deletionTimestamp ?? null }
     }

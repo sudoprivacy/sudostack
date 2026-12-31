@@ -24,15 +24,18 @@ class QualificationTest(unittest.TestCase):
         (self.root / "release.json").write_text(json.dumps({"placement": "kubernetes", "sha256": hashes}))
         self.worker = {"name": kube.WORKER, "image": "pinned",
                        "env": [{"name": "AI_DEV_BROWSER_ALLOW_LOOPBACK_NAV", "value": "1"}]}
+        self.worker["volumeMounts"] = [{"name": "browser-profiles", "mountPath": "/var/lib/adb-profiles"}]
+        self.runtime = {"name": "runtime", "volumeMounts": [{"name": "data", "mountPath": "/data"}]}
         self.pod = {
             "metadata": {"uid": "original"},
-            "spec": {"runtimeClassName": "gvisor", "containers": [self.worker, {"name": "runtime"}],
+            "spec": {"runtimeClassName": "gvisor", "containers": [self.worker, self.runtime],
                      "volumes": [{"name": v, "persistentVolumeClaim": {"claimName": v}}
                                  for v in ("data", "browser-profiles")]},
             "status": {"containerStatuses": [{"name": n, "ready": True, "containerID": n}
                                              for n in ("runtime", kube.WORKER)]},
         }
         self.claims = {"data": "nexus-uid", "browser-profiles": "profiles-uid"}
+        self.volumes = {"data": "nexus-volume", "browser-profiles": "profiles-volume"}
         self.get = self.start_patch("subprocess.check_output", side_effect=self.resource)
         self.run = self.start_patch("subprocess.run", side_effect=self.probe)
 
@@ -53,7 +56,7 @@ class QualificationTest(unittest.TestCase):
             return json.dumps(self.pod)
         self.assertEqual(kind, "pvc")
         return json.dumps({"metadata": {"uid": self.claims[name]}, "status": {"phase": "Bound"},
-                           "spec": {"storageClassName": "retained"}})
+                           "spec": {"storageClassName": "retained", "volumeName": self.volumes[name]}})
 
     def qualify(self, receipt=None):
         return kube.qualify(self.root, "fixture", "isolated", "owner", receipt)
@@ -86,6 +89,27 @@ class QualificationTest(unittest.TestCase):
         for volume in self.claims:
             with patch.dict(self.claims, {volume: "new"}), self.assertRaises(ValueError):
                 self.qualify(first)
+        self.run.assert_not_called()
+
+    def test_claim_identity_and_persistent_volume_must_both_survive(self):
+        first = self.qualify()
+        self.run.reset_mock()
+        self.pod["metadata"]["uid"] = "replacement"
+        for volumes, change in [(self.claims, {"data": ""}), (self.volumes, {"browser-profiles": ""}),
+                                (self.volumes, {"data": self.volumes["browser-profiles"]})]:
+            with patch.dict(volumes, change), self.assertRaises(ValueError):
+                self.qualify()
+        with patch.dict(self.volumes, {"data": "replacement"}), self.assertRaisesRegex(ValueError, "same candidate"):
+            self.qualify(first)
+        self.run.assert_not_called()
+
+    def test_wrong_mounts_fail_before_first_probe(self):
+        for container, peer in [(self.runtime, self.worker), (self.worker, self.runtime)]:
+            mount = container["volumeMounts"][0]
+            for mounts in ([], [dict(mount, readOnly=True)], [dict(mount, mountPath="/elsewhere")],
+                           [dict(mount, subPath="nested")], [mount, *peer["volumeMounts"]]):
+                with patch.dict(container, {"volumeMounts": mounts}), self.assertRaisesRegex(ValueError, "mount"):
+                    self.qualify()
         self.run.assert_not_called()
 
     def test_refuse_wrong_placement_and_tampered_probes(self):
