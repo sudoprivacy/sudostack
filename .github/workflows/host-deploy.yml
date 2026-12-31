@@ -2,10 +2,10 @@ name: Shared host deploy
 
 on:
   pull_request:
-    paths: ['tools/deploy/**', 'docs/deployment/agent-host.md', 'docs/design/cohost-deploy-and-domain-join.md', '.github/workflows/host-deploy.yml']
+    paths: ['tools/deploy/**', 'docs/deployment/agent-host.md', 'docs/deployment/nexus-node.md', 'docs/design/cohost-deploy-and-domain-join.md', '.github/workflows/host-deploy.yml']
   push:
     branches: [main]
-    paths: ['tools/deploy/**', 'docs/deployment/agent-host.md', 'docs/design/cohost-deploy-and-domain-join.md', '.github/workflows/host-deploy.yml']
+    paths: ['tools/deploy/**', 'docs/deployment/agent-host.md', 'docs/deployment/nexus-node.md', 'docs/design/cohost-deploy-and-domain-join.md', '.github/workflows/host-deploy.yml']
 
 permissions:
   contents: read
@@ -27,6 +27,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m unittest discover -s tools/deploy -p 'test_*.py' -v
+      - name: Install, upgrade, reboot and remove a Nexus node on systemd hosts
+        run: bash tools/deploy/e2e_nexus_node.sh
       - name: Package committed device actions with the shared offline builder
         run: >-
           python tools/deploy/cos_bundle.py create-actions
