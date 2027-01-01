@@ -129,8 +129,14 @@ void test('sidecar health uses the private listener without launching Python or 
       assert.equal(cmd[1], '-q')
       assert.equal(cmd.at(-1), 'http://127.0.0.1:8098/healthz')
       assert.equal(cmd[cmd.indexOf('--noproxy') + 1], '*')
-      assert.ok(Number(cmd[cmd.indexOf('--max-time') + 1]) < probe.timeoutSeconds)
+      assert.equal(cmd[cmd.indexOf('--max-time') + 1], '2')
     }
+    assert.equal(container.startupProbe.timeoutSeconds, 4)
+    // Allow a delayed exec and the entire loopback request within one period.
+    const live = container.livenessProbe
+    assert.ok(live.timeoutSeconds >= 5 + Number(live.exec.command[live.exec.command.indexOf('--max-time') + 1]))
+    assert.ok(live.timeoutSeconds < live.periodSeconds)
+    assert.equal(live.periodSeconds, 15)
   }
 })
 

@@ -344,7 +344,11 @@ keys and Nexus identity out of Chrome.
 The Kubernetes staging command enables `browser.controller`. The worker keeps
 MCP on 127.0.0.1:8098. Startup and liveness checks use the browser
 image's curl against the loopback health endpoint, with proxy settings
-and user configuration disabled. Neither check starts Chrome.
+and user configuration disabled. Both requests time out after two seconds.
+Kubelet allows four seconds for the startup command and ten for each
+liveness command, including the time runsc takes to start curl while
+Chrome is launching. Liveness runs every fifteen seconds. Neither check
+starts Chrome.
 The controller uses a separate ClusterIP Service
 at `https://<browser-resource>.<namespace>.svc:8099`. Resolve that DNS name
 from the controller and restrict ingress to the controller identity using

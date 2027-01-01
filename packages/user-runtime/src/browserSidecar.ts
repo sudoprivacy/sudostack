@@ -51,7 +51,7 @@ export function browserSidecar(name: string, options: BrowserSidecar, imagePullP
   const check = {
     exec: { command: ['curl', '-q', '--noproxy', '*', '-fsS', '--max-time', '2',
       '-o', '/dev/null', 'http://127.0.0.1:8098/healthz'] },
-    timeoutSeconds: 4, periodSeconds: 15,
+    timeoutSeconds: 4,
   }
   return {
     container: {
@@ -74,7 +74,9 @@ export function browserSidecar(name: string, options: BrowserSidecar, imagePullP
       volumeMounts: [...Array.from(privateMounts, ([name, mountPath]) => ({ name, mountPath })),
         ...(options.controller ? [controllerMount] : [])],
       startupProbe: { ...check, periodSeconds: 2, failureThreshold: 20 },
-      livenessProbe: check,
+      // runsc may spend several seconds scheduling ExecSync during a cold
+      // Chrome launch. Keep curl bounded even when the runtime is busy.
+      livenessProbe: { ...check, timeoutSeconds: 10, periodSeconds: 15 },
     },
     volumes: [
       ...(options.controller ? [controllerVolume(resource)] : []),
