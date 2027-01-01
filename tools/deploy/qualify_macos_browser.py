@@ -1,4 +1,4 @@
-"""Run both Enterprise browser probes in a disposable, loopback-only Aqua job."""
+"""Qualify a disposable Aqua browser or check the installed worker against its release."""
 
 import argparse
 from contextlib import contextmanager
@@ -39,9 +39,10 @@ def check_sdk(dist, revision):
     raise ValueError("Use a venv built from the staged ai-dev-browser revision")
 
 
-def verified_files(candidate, root):
-    # Only materialize declared files in the private test directory. Stray
-    # modules and the target installation's state must never be imported.
+def release_files(candidate):
+    # Only copy declared files for a disposable test. The installed check
+    # reads the approved adapter files as bytes, never imports them.
+    files = {}
     release = json.loads((candidate / "release.json").read_bytes())
     required = {PLIST, "native.json", "adapter/container_serve.py",
                 "checks/verify_control.py", "checks/verify_profile.py"}
@@ -56,12 +57,19 @@ def verified_files(candidate, root):
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Digest mismatch for {name}")
+        files[name] = data
+    return json.loads(files["native.json"]), plistlib.loads(files[PLIST]), files
+
+
+def verified_files(candidate, root):
+    native, job, files = release_files(candidate)
+    for name, data in files.items():
         (root / name).parent.mkdir(exist_ok=True)
         (root / name).write_bytes(data)
-    return json.loads((root / "native.json").read_bytes()), plistlib.loads((root / PLIST).read_bytes())
+    return native, job
 
 
-def isolated_job(job, native, root, port, env):
+def staged_arguments(job, native):
     args = list(job["ProgramArguments"])
     if job["LimitLoadToSessionType"] != "Aqua" or job["Label"] + ".plist" != PLIST:
         raise ValueError("Expected an Aqua browser job")
@@ -70,6 +78,19 @@ def isolated_job(job, native, root, port, env):
     offset = args.index("--native-accounts") + 1
     if args[offset:offset + 2] != [native["account"], native["engineAccount"]]:
         raise ValueError("Account binding mismatch")
+    prefix = native["root"] + "/"
+    if (not Path(prefix).is_absolute() or ".." in Path(prefix).parts
+            or args[:4] != [prefix + "venv/bin/python3", "-E", "-s", prefix + "adapter/container_serve.py"]):
+        raise ValueError("Browser program does not match the staged root")
+    for option, name in (("--managed-profiles", "profiles"), ("--profile-root", "run"),
+                         ("--credential-directory", "credentials")):
+        if args[args.index(option) + 1] != prefix + name:
+            raise ValueError("Browser state does not match the staged root")
+    return args
+
+
+def isolated_job(job, native, root, port, env):
+    args = staged_arguments(job, native)
     for option in ("--controller-ip", "--controller-tls-directory"):
         if option in args:
             pos = args.index(option)
@@ -95,12 +116,60 @@ def wait_for(predicate, seconds, reason):
         time.sleep(0.2)
 
 
-def job_pid(key):
+def job_pid(key, expected_args=None):
     state = subprocess.run(["/bin/launchctl", "print", key], capture_output=True, timeout=8)
     if state.returncode:
         return None
+    if expected_args is not None:
+        # Inspect only this job. Its launchctl output can include private
+        # environment values and must never be printed or returned.
+        block = re.search(rb"(?ms)^\s*arguments = \{\n(.*?)^\s*\}$", state.stdout)
+        program = re.search(rb"(?m)^\s*program = (.+)$", state.stdout)
+        if (not program or program[1] != os.fsencode(expected_args[0]) or not block
+                or [line.strip() for line in block[1].splitlines()] != list(map(os.fsencode, expected_args))):
+            raise ValueError("Loaded browser arguments differ from the release")
     match = re.search(rb"(?m)^\s*pid = ([0-9]+)$", state.stdout)
     return int(match[1]) if match else 0
+
+
+def owns_listeners(pid, addresses):
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid),
+                             "-iTCP", "-sTCP:LISTEN", "-Fnu"], capture_output=True, timeout=8)
+    fields = result.stdout.splitlines()
+    return (not result.returncode and f"p{pid}".encode() in fields
+            and f"u{os.getuid()}".encode() in fields
+            and sorted(row[1:] for row in fields if row.startswith(b"n")) == sorted(addresses))
+
+
+def verify_running(job):
+    args = job["ProgramArguments"]
+    key = f"gui/{os.getuid()}/" + job["Label"]
+    pid = job_pid(key, args)
+    port = args[args.index("--port") + 1]
+    addresses = [f"127.0.0.1:{port}".encode()]
+    if "--controller-ip" in args:
+        ip = args[args.index("--controller-ip") + 1]
+        addresses.append((f"[{ip}]:8099" if ":" in ip else f"{ip}:8099").encode())
+    if not pid or not owns_listeners(pid, addresses):
+        raise ValueError("Expected the desktop worker to own exactly the staged listeners")
+    if job_pid(key, args) != pid or os.stat("/dev/console").st_uid != os.getuid():
+        raise ValueError("Browser job or desktop changed during verification")
+
+
+def verify_installed(candidate):
+    import pwd
+
+    native, job, files = release_files(candidate)
+    staged_arguments(job, native)
+    if pwd.getpwnam(native["account"]).pw_uid != os.getuid():
+        raise ValueError("Run as the staged browser account")
+    install = Path(native["root"]).resolve(strict=True)
+    for name, data in files.items():
+        if name.startswith("adapter/"):
+            path = install / name
+            if path.resolve() != path or not path.is_file() or path.read_bytes() != data:
+                raise ValueError("Installed browser adapter differs from the release")
+    verify_running(job)
 
 
 def idle(root):
@@ -123,10 +192,7 @@ def service(root, job, port):
         if not pid:
             return False
         # Never send a test credential to an unrelated process racing to bind.
-        listeners = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid),
-                                    "-iTCP", "-sTCP:LISTEN", "-Fn"], capture_output=True, timeout=8)
-        addresses = [row for row in listeners.stdout.splitlines() if row.startswith(b"n")]
-        if listeners.returncode or addresses != [f"n127.0.0.1:{port}".encode()]:
+        if not owns_listeners(pid, [f"127.0.0.1:{port}".encode()]):
             return False
         try:
             with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=1) as response:
@@ -137,6 +203,7 @@ def service(root, job, port):
     try:
         subprocess.run(["/bin/launchctl", "bootstrap", scope, path], check=True, capture_output=True, timeout=15)
         wait_for(ready, 30, "Isolated Aqua worker did not become ready on its private port")
+        verify_running(job)
         if not idle(root):
             raise RuntimeError("Chrome started before demand")
         yield
@@ -186,15 +253,27 @@ def interrupted(*_):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chrome", type=Path, required=True, help="Absolute Chrome executable path")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--chrome", type=Path, help="Run disposable probes with this absolute Chrome executable")
+    mode.add_argument("--installed", action="store_true", help="Read-only check of the running desktop worker")
     args = parser.parse_args()
-    if sys.platform != "darwin" or os.getuid() == 0 or os.getuid() != os.stat("/dev/console").st_uid:
+    if (sys.platform != "darwin" or os.getuid() == 0 or os.getuid() != os.geteuid()
+            or os.getuid() != os.stat("/dev/console").st_uid):
         parser.error("Run as the browser user in the active Mac desktop")
+    candidate = Path(__file__).resolve().parent
+    if args.installed:
+        try:
+            verify_installed(candidate)
+        except (OSError, KeyError, IndexError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+            reason = str(exc) if type(exc) is ValueError else "Unable to verify the installed desktop worker"
+            parser.exit(1, reason + "\n")
+        print("PASS installed Aqua worker matches staged adapter files, arguments, identity and listeners")
+        sys.exit(0)
     if not args.chrome.is_absolute() or not args.chrome.is_file() or not os.access(args.chrome, os.X_OK):
         parser.error("Choose the installed Chrome executable")
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, interrupted)
     with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="owner-browser-") as temp:
-        run(Path(__file__).resolve().parent, Path(temp), args.chrome)
+        run(candidate, Path(temp), args.chrome)
     print("PASS isolated Aqua worker, control, restart and cleanup")

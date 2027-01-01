@@ -47,6 +47,76 @@ class BrowserQualificationTest(unittest.TestCase):
                 args = [replacement if part == original else part for part in self.job["ProgramArguments"]]
                 probe.isolated_job(dict(self.job, ProgramArguments=args), self.native, Path("/tmp/demo"), 59102, self.env)
 
+    def test_staged_paths_must_bind_the_account_to_the_installation(self):
+        for suffix in ("venv/bin/python3", "adapter/container_serve.py", "profiles", "run", "credentials"):
+            args = self.job["ProgramArguments"].copy()
+            args[args.index(self.native["root"] + "/" + suffix)] = "/another/" + suffix
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "staged root"):
+                probe.staged_arguments(dict(self.job, ProgramArguments=args), self.native)
+
+    def test_inspect_loaded_arguments_without_exposing_job_environment(self):
+        args = self.job["ProgramArguments"]
+        state = "program = " + args[0] + "\narguments = {\n\t\t" + "\n\t\t".join(args) + "\n\t}\nsecret => private\npid = 123\n"
+        for actual in (state, state.replace("program = ", "program = other"), state.replace("/profiles", "/elsewhere"), state.replace("arguments", "other"),
+                       state.replace("--temporary-sessions", "--temporary-sessions\n\t\t--headless")):
+            with patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=actual.encode())):
+                if actual == state:
+                    self.assertEqual(probe.job_pid("gui/501/job", args), 123)
+                else:
+                    with self.assertRaisesRegex(ValueError, "^Loaded browser arguments differ from the release$"):
+                        probe.job_pid("gui/501/job", args)
+
+    def test_running_worker_must_own_all_and_only_the_expected_listeners(self):
+        fields = b"p123\nu501\nf5\nn10.0.0.9:8099\nf4\nn127.0.0.1:8098\n"
+        with (patch.object(probe.os, "getuid", return_value=501, create=True),
+              patch.object(probe.os, "stat", return_value=SimpleNamespace(st_uid=501)),
+              patch.object(probe, "job_pid", return_value=123) as pid):
+            for actual in (fields, fields.replace(b"p123", b"p456"), fields.replace(b"u501", b"u502"),
+                           fields.replace(b"127.0.0.1", b"*"), fields.replace(b"n10.0.0.9:8099\n", b""),
+                           fields + b"f6\nn*:8100\n"):
+                with patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=actual)):
+                    if actual == fields:
+                        probe.verify_running(self.job)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "listeners"):
+                            probe.verify_running(self.job)
+            with patch.object(probe, "owns_listeners", return_value=True):
+                pid.side_effect = [123, 456]
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    probe.verify_running(self.job)
+
+    def test_installed_probe_only_reads_the_adapter_and_rejects_drift(self):
+        lookup = SimpleNamespace(getpwnam=lambda name: SimpleNamespace(pw_uid=501))
+        with (tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {"pwd": lookup}),
+              patch.object(probe.os, "getuid", return_value=501, create=True) as uid,
+              patch.object(probe, "verify_running") as running):
+            root = Path(folder).resolve()
+            native = dict(self.native, root=str(root))
+            _, raw = owner_browser.native_service("macos", str(root), "desktop", 8098, engine_account="ops")
+            job = plistlib.loads(raw)
+            adapter = root / "adapter/container_serve.py"
+            adapter.parent.mkdir()
+            adapter.write_bytes(b"approved")
+            files = {"adapter/container_serve.py": b"approved", "checks/verify_control.py": b"test"}
+            with patch.object(probe, "release_files", return_value=(native, job, files)):
+                probe.verify_installed(root)
+                running.assert_called_once_with(job)
+                running.reset_mock()
+                uid.return_value = 502
+                with self.assertRaisesRegex(ValueError, "staged browser account"):
+                    probe.verify_installed(root)
+                uid.return_value = 501
+                adapter.write_bytes(b"modified")
+                with self.assertRaisesRegex(ValueError, "adapter"):
+                    probe.verify_installed(root)
+                adapter.unlink()
+                copy = root / "copy"
+                copy.write_bytes(b"approved")
+                adapter.symlink_to(copy)
+                with self.assertRaisesRegex(ValueError, "adapter"):
+                    probe.verify_installed(root)
+                running.assert_not_called()
+
     def test_sdk_pin_must_match_metadata(self):
         rev = "a" * 40
         def check(version, direct=None):

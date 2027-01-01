@@ -280,8 +280,24 @@ only the intended Agent profiles retained the test cookies. The job is unloaded
 and the temporary directory is removed. A pass covers local browser behavior.
 It does not verify the live managed engine, remote mTLS or business access.
 
-After installation, repeat the identity check **as the managed engine
-account** with its normal groups and the browser desktop still active.
+After installation, run this read-only check **as the browser desktop
+user** from the verified candidate directory.
+
+```sh
+python3 -IB qualify_macos_browser.py --installed
+```
+
+This compares the installed adapter files and the loaded Aqua job's
+arguments with the release. It checks that the same process under the
+browser UID owns exactly the expected listeners, including the private
+controller address if configured. A different profile path, missing
+listener or restart during the check fails verification. The check does
+not start a job, contact a listener, open credentials or inspect profiles.
+It verifies the files on disk and the job configuration. Restart a worker
+after updating its code so it loads those files.
+
+Then repeat the identity check **as the managed engine account** with its
+normal groups and the browser desktop still active.
 Use a verified, read-only copy of the same script and `native.json`.
 Run the check before assigning browser work to the Agent.
 
