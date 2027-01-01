@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import stat
 import subprocess
 import sys
 
@@ -58,7 +59,38 @@ def verify_tree(snapshot, root, engine):
         raise ValueError("Expected exactly one nexusd-cluster under the managed job")
 
 
-def verify(label, native):
+def verify_storage(root, browser):
+    """Check the installed directories as the engine, without enumerating their contents."""
+    base = Path(root) if isinstance(root, str) else Path()
+    if not base.is_absolute() or len(base.parts) < 3 or ".." in base.parts:
+        raise ValueError("Expected the staged native install root")
+    if os.access(base, os.W_OK):
+        raise ValueError("The engine can modify the browser installation")
+    for path in (base / "profiles", base / "run"):
+        # Require positive evidence of a real browser directory. A missing
+        # mount or an inaccessible ancestor is not proof of isolation.
+        before = path.lstat()
+        if (before.st_uid != browser or not stat.S_ISDIR(before.st_mode)
+                or stat.S_IMODE(before.st_mode) != 0o700):
+            raise ValueError("Expected private browser-owned directories")
+        # ACLs can grant individual rights even with mode 0700. Checking
+        # combined flags would miss a grant of just one of those rights.
+        if any(os.access(path, right) for right in (os.R_OK, os.W_OK, os.X_OK)):
+            raise ValueError("Engine has access to private browser storage")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except PermissionError:
+            pass
+        else:
+            os.close(fd)
+            raise ValueError("Engine can open private browser storage")
+        after = path.lstat()
+        if (not os.path.samestat(before, after) or before.st_uid != after.st_uid
+                or before.st_mode != after.st_mode):
+            raise ValueError("Browser storage changed during verification")
+
+
+def verify(label, native, *, as_engine=False):
     import pwd
 
     def uid(field):
@@ -70,11 +102,17 @@ def verify(label, native):
     browser, engine = uid("account"), uid("engineAccount")
     if min(browser, engine) <= 0 or browser == engine:
         raise ValueError("Expected distinct non-root identities")
-    if os.geteuid() != browser or os.stat("/dev/console").st_uid != browser:
-        raise ValueError("Run in the intended browser user's active desktop session")
+    if as_engine and (os.getuid() != engine or os.geteuid() != engine):
+        raise ValueError("Run the storage check as the staged engine account")
+    if not as_engine and os.geteuid() != browser:
+        raise ValueError("Run the preflight as the browser desktop user")
+    if os.stat("/dev/console").st_uid != browser:
+        raise ValueError("Expected the browser user's active desktop session")
     pid = daemon_pid(label)
     snapshot = command("/bin/ps", "-axo", "pid=,ppid=,uid=,comm=")
     verify_tree(snapshot, pid, engine)
+    if as_engine:
+        verify_storage(native.get("root"), browser)
     if daemon_pid(label) != pid or os.stat("/dev/console").st_uid != browser:
         raise ValueError("Desktop session or managed service changed during verification")
 
@@ -82,6 +120,8 @@ def verify(label, native):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine-label", required=True, help="Managed system LaunchDaemon label")
+    parser.add_argument("--as-engine", action="store_true",
+                        help="After installation, check private browser directories as the running engine user")
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("Run this check on the target Mac")
@@ -89,10 +129,14 @@ def main():
         native = json.load(sys.stdin)
         if not isinstance(native, dict):
             raise ValueError("Expected native.json on stdin")
-        verify(args.engine_label, native)
+        verify(args.engine_label, native, as_engine=args.as_engine)
     except (OSError, KeyError, subprocess.SubprocessError, ValueError) as exc:
-        reason = str(exc) if type(exc) is ValueError else "Cannot read the staged identity or live service"
+        reason = (str(exc) if type(exc) is ValueError else
+                  "Cannot verify the staged identity, live service or installed browser directories")
         parser.exit(1, reason + "\n")
+    if args.as_engine:
+        print("PASS managed engine denied access to installed browser profiles and run state")
+        return
     print("PASS active desktop and managed Nexus match the two distinct staged service accounts")
 
 
