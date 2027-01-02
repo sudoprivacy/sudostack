@@ -119,7 +119,7 @@ WantedBy=multi-user.target
 
 
 SITE_CHECKS = {
-    "macos": ("verify_macos_browser.py", "qualify_macos_browser.py"),
+    "macos": ("verify_macos_browser.py", "qualify_macos_browser.py", "activate_macos_browser.py"),
     "kubernetes": ("qualify_kubernetes_browser.py",),
     "linux": (),
 }

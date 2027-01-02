@@ -280,15 +280,36 @@ only the intended Agent profiles retained the test cookies. The job is unloaded
 and the temporary directory is removed. A pass covers local browser behavior.
 It does not verify the live managed engine, remote mTLS or business access.
 
-After installation, run this read-only check **as the browser desktop
-user** from the verified candidate directory.
+For first activation on a managed Mac, provision the native installation
+as described in “Stage a native browser” below. Use a dedicated venv with
+one installed SDK distribution. Verify the candidate hashes before running
+the bundled tools. As the active desktop user, from the candidate directory,
+run
+
+```sh
+python3 -EsB activate_macos_browser.py --engine-label "$OPS_LABEL"
+```
+
+The command checks the installed adapter, SDK metadata and managed Nexus
+identity. It publishes the new login item under the user's LaunchAgents
+directory and starts the worker in that user's Aqua session. It checks
+the listeners, health and identities again. A failed start rolls back
+the login item and job created by this attempt. If the item was replaced
+or the job belongs to another installation, inspect the reported conflict
+before proceeding. A second activation refuses to replace an existing job
+or login item. Keep the controller route closed until the storage and
+identity checks pass. Provisioning, upgrades and issuing credentials are
+separate operations.
+
+For a running installation, run this read-only check **as the browser
+desktop user** from the verified candidate directory.
 
 ```sh
 python3 -IB qualify_macos_browser.py --installed
 ```
 
-This compares the installed adapter files and the loaded Aqua job's
-arguments with the release. It checks that the same process under the
+This compares installed adapter files, the SDK revision from the venv's
+distribution metadata and the loaded Aqua job's arguments with the release. It checks that the same process under the
 browser UID owns exactly the expected listeners, including the private
 controller address if configured. A different profile path, missing
 listener or restart during the check fails verification. The check does

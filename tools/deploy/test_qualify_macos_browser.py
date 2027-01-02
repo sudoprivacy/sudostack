@@ -85,13 +85,47 @@ class BrowserQualificationTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed"):
                     probe.verify_running(self.job)
 
-    def test_installed_probe_only_reads_the_adapter_and_rejects_drift(self):
+    @staticmethod
+    def installed_venv(root, pin):
+        venv = root / "venv"
+        site = venv / "lib/python3.13/site-packages"
+        package = site / "ai_dev_browser"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("raise RuntimeError('must not import')")
+        meta = site / "ai_dev_browser-0.1.dist-info"
+        meta.mkdir()
+        (meta / "METADATA").write_text("Name: ai-dev-browser\nVersion: 0.1+" + pin + "\n")
+        (venv / "pyvenv.cfg").write_text("include-system-site-packages = false\n")
+        (venv / "bin").mkdir()
+        python = venv / "bin/python3"
+        python.write_text("must not execute")
+        python.chmod(0o755)
+        return site
+
+    def test_installed_sdk_requires_a_unique_local_distribution_without_running_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            pin = "a" * 40
+            with self.assertRaises(ValueError):
+                probe.check_installed_sdk(root, pin)
+            site = self.installed_venv(root, pin)
+            probe.check_installed_sdk(root, pin)
+            with self.assertRaisesRegex(ValueError, "revision"):
+                probe.check_installed_sdk(root, "b" * 40)
+            fake = site / "ai_dev_browser-1.0.dist-info"
+            fake.mkdir()
+            (fake / "METADATA").write_text("Name: ai-dev-browser\nVersion: 1.0+" + pin + "\n")
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                probe.check_installed_sdk(root, pin)
+
+    def test_installed_probe_only_reads_package_files_and_rejects_drift(self):
         lookup = SimpleNamespace(getpwnam=lambda name: SimpleNamespace(pw_uid=501))
         with (tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {"pwd": lookup}),
               patch.object(probe.os, "getuid", return_value=501, create=True) as uid,
               patch.object(probe, "verify_running") as running):
             root = Path(folder).resolve()
-            native = dict(self.native, root=str(root))
+            native = dict(self.native, root=str(root), aiDevBrowser="a" * 40)
+            self.installed_venv(root, native["aiDevBrowser"])
             _, raw = owner_browser.native_service("macos", str(root), "desktop", 8098, engine_account="ops")
             job = plistlib.loads(raw)
             adapter = root / "adapter/container_serve.py"
@@ -102,6 +136,10 @@ class BrowserQualificationTest(unittest.TestCase):
                 probe.verify_installed(root)
                 running.assert_called_once_with(job)
                 running.reset_mock()
+                native["aiDevBrowser"] = "b" * 40
+                with self.assertRaisesRegex(ValueError, "revision"):
+                    probe.verify_installed(root)
+                native["aiDevBrowser"] = "a" * 40
                 uid.return_value = 502
                 with self.assertRaisesRegex(ValueError, "staged browser account"):
                     probe.verify_installed(root)
@@ -184,7 +222,7 @@ print('wrongly continued')
                 patch.object(subprocess, "run") as run:
             job = probe.isolated_job(self.job, self.native, Path(folder), 59102, self.env)
             with self.assertRaisesRegex(RuntimeError, "not ready"):
-                with probe.service(Path(folder), job, 59102):
+                with probe.service(Path(folder), job):
                     self.fail("a failed startup cannot run a probe")
             self.assertEqual(run.call_args_list[-1].args[0], ["/bin/launchctl", "bootout", "gui/501/" + job["Label"]])
 

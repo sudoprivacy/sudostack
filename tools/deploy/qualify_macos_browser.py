@@ -39,6 +39,21 @@ def check_sdk(dist, revision):
     raise ValueError("Use a venv built from the staged ai-dev-browser revision")
 
 
+def check_installed_sdk(install, revision):
+    # Inspect only the installed venv. Do not import site hooks or execute its interpreter.
+    venv = install / "venv"
+    sites = list((venv / "lib").glob("python*/site-packages"))
+    if (len(sites) != 1 or not (venv / "pyvenv.cfg").is_file()
+            or not os.access(venv / "bin/python3", os.X_OK)):
+        raise ValueError("Expected a single installed browser virtual environment")
+    site = sites[0].resolve(strict=True)
+    packages = list(metadata.distributions(name="ai-dev-browser", path=[str(site)]))
+    module = site / "ai_dev_browser/__init__.py"
+    if len(packages) != 1 or not module.is_file() or module.resolve() != module:
+        raise ValueError("Expected exactly one installed ai-dev-browser package")
+    check_sdk(packages[0], revision)
+
+
 def release_files(candidate):
     # Only copy declared files for a disposable test. The installed check
     # reads the approved adapter files as bytes, never imports them.
@@ -116,10 +131,16 @@ def wait_for(predicate, seconds, reason):
         time.sleep(0.2)
 
 
-def job_pid(key, expected_args=None):
+def job_pid(key, expected_args=None, *, source=None):
     state = subprocess.run(["/bin/launchctl", "print", key], capture_output=True, timeout=8)
-    if state.returncode:
+    if state.returncode == 113:  # launchctl service not found
         return None
+    if state.returncode:
+        raise ValueError("Cannot inspect the browser job")
+    if source is not None:
+        path = re.search(rb"(?m)^\s*path = (.+)$", state.stdout)
+        if not path or path[1] != os.fsencode(source):
+            raise ValueError("Browser job belongs to another installation")
     if expected_args is not None:
         # Inspect only this job. Its launchctl output can include private
         # environment values and must never be printed or returned.
@@ -145,18 +166,23 @@ def verify_running(job):
     args = job["ProgramArguments"]
     key = f"gui/{os.getuid()}/" + job["Label"]
     pid = job_pid(key, args)
-    port = args[args.index("--port") + 1]
-    addresses = [f"127.0.0.1:{port}".encode()]
-    if "--controller-ip" in args:
-        ip = args[args.index("--controller-ip") + 1]
-        addresses.append((f"[{ip}]:8099" if ":" in ip else f"{ip}:8099").encode())
+    addresses = listeners(args)
     if not pid or not owns_listeners(pid, addresses):
         raise ValueError("Expected the desktop worker to own exactly the staged listeners")
     if job_pid(key, args) != pid or os.stat("/dev/console").st_uid != os.getuid():
         raise ValueError("Browser job or desktop changed during verification")
 
 
-def verify_installed(candidate):
+def listeners(args):
+    port = args[args.index("--port") + 1]
+    addresses = [f"127.0.0.1:{port}".encode()]
+    if "--controller-ip" in args:
+        ip = args[args.index("--controller-ip") + 1]
+        addresses.append((f"[{ip}]:8099" if ":" in ip else f"{ip}:8099").encode())
+    return addresses
+
+
+def installed_job(candidate):
     import pwd
 
     native, job, files = release_files(candidate)
@@ -169,6 +195,12 @@ def verify_installed(candidate):
             path = install / name
             if path.resolve() != path or not path.is_file() or path.read_bytes() != data:
                 raise ValueError("Installed browser adapter differs from the release")
+    check_installed_sdk(install, native["aiDevBrowser"])
+    return native, job
+
+
+def verify_installed(candidate):
+    _, job = installed_job(candidate)
     verify_running(job)
 
 
@@ -178,32 +210,16 @@ def idle(root):
 
 
 @contextmanager
-def service(root, job, port):
+def service(root, job):
     scope = f"gui/{os.getuid()}"
     key = scope + "/" + job["Label"]
     path = root / "isolated.plist"
     path.write_bytes(plistlib.dumps(job))
     if job_pid(key) is not None or not idle(root):
         raise RuntimeError("Unexpected job or browser before startup")
-    opener = build_opener(ProxyHandler({}))
-
-    def ready():
-        pid = job_pid(key)
-        if not pid:
-            return False
-        # Never send a test credential to an unrelated process racing to bind.
-        if not owns_listeners(pid, [f"127.0.0.1:{port}".encode()]):
-            return False
-        try:
-            with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=1) as response:
-                return response.status == 200 and job_pid(key) == pid
-        except OSError:
-            return False
-
     try:
         subprocess.run(["/bin/launchctl", "bootstrap", scope, path], check=True, capture_output=True, timeout=15)
-        wait_for(ready, 30, "Isolated Aqua worker did not become ready on its private port")
-        verify_running(job)
+        wait_for_job(job)
         if not idle(root):
             raise RuntimeError("Chrome started before demand")
         yield
@@ -212,6 +228,29 @@ def service(root, job, port):
         if job_pid(key) is not None:
             subprocess.run(["/bin/launchctl", "bootout", key], check=True, capture_output=True, timeout=20)
         wait_for(lambda: job_pid(key) is None and idle(root), 15, "Test job or Chrome still running")
+
+
+def wait_for_job(job):
+    key = f"gui/{os.getuid()}/" + job["Label"]
+    args = job["ProgramArguments"]
+    port = args[args.index("--port") + 1]
+    opener = build_opener(ProxyHandler({}))
+
+    def ready():
+        pid = job_pid(key)
+        if not pid:
+            return False
+        # Never send a test credential to an unrelated process racing to bind.
+        if not owns_listeners(pid, listeners(args)):
+            return False
+        try:
+            with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=1) as response:
+                return response.status == 200 and job_pid(key) == pid
+        except OSError:
+            return False
+
+    wait_for(ready, 30, "Aqua worker did not become ready on its expected listeners")
+    verify_running(job)
 
 
 def run(candidate, root, chrome):
@@ -240,7 +279,7 @@ def run(candidate, root, chrome):
 
     marker = secrets.token_hex(8)
     for phase in ("first", "recreated"):
-        with service(root, launch, port):
+        with service(root, launch):
             if phase == "first":
                 probe("verify_control.py")
             probe("verify_profile.py", phase, marker, "--native-profiles", root / "profiles")
@@ -267,7 +306,7 @@ if __name__ == "__main__":
         except (OSError, KeyError, IndexError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             reason = str(exc) if type(exc) is ValueError else "Unable to verify the installed desktop worker"
             parser.exit(1, reason + "\n")
-        print("PASS installed Aqua worker matches staged adapter files, arguments, identity and listeners")
+        print("PASS installed Aqua worker matches staged adapter files, SDK pin, arguments, identity and listeners")
         sys.exit(0)
     if not args.chrome.is_absolute() or not args.chrome.is_file() or not os.access(args.chrome, os.X_OK):
         parser.error("Choose the installed Chrome executable")

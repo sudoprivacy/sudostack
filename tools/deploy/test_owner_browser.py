@@ -26,7 +26,8 @@ class OwnerBrowserTest(unittest.TestCase):
             verifier = tool.with_name("verify_macos_browser.py")
             qualifier = tool.with_name("qualify_macos_browser.py")
             kube = tool.with_name("qualify_kubernetes_browser.py")
-            for file in (tool, runtime, verifier, qualifier, kube):
+            activation = tool.with_name("activate_macos_browser.py")
+            for file in (tool, runtime, verifier, qualifier, activation, kube):
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text("initial")
 
@@ -62,6 +63,10 @@ class OwnerBrowserTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SudoStack"):
                     browser.verify_site_revision(revision, "macos")
                 qualifier.write_text("initial")
+                activation.write_text("unreleased activation")
+                with self.assertRaisesRegex(ValueError, "SudoStack"):
+                    browser.verify_site_revision(revision, "macos")
+                activation.write_text("initial")
                 verifier.write_text("other verifier")
                 with self.assertRaisesRegex(ValueError, "SudoStack"):
                     browser.verify_site_revision(revision, "macos")
