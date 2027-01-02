@@ -13,14 +13,31 @@ WORKER = "ai-dev-browser-worker"
 MOUNTS = {"runtime": ("data", "/data"), WORKER: ("browser-profiles", "/var/lib/adb-profiles")}
 
 
+def valid_id(value):
+    return isinstance(value, str) and bool(value) and not any(c.isspace() for c in value)
+
+
+def validate_first(previous, target):
+    if (not isinstance(previous, dict) or previous.get("phase") != "first"
+            or not valid_id(previous.get("podUID"))
+            or not isinstance(previous.get("run"), str) or not re.fullmatch("[a-f0-9]{24}", previous["run"])
+            or not isinstance(previous.get("binding"), dict)
+            or previous["binding"].keys() != target.keys() | {"claims"}):
+        raise ValueError("Invalid first-phase receipt")
+    for field, value in target.items():
+        if previous["binding"][field] != value:
+            raise ValueError(f"First-phase {field} mismatch")
+
+
 def snapshot(get, pod, placement):
     obj = get("pod", pod)
     spec, meta = obj["spec"], obj["metadata"]
     containers = {c["name"]: c for c in spec["containers"]}
     status = {c["name"]: c for c in obj["status"].get("containerStatuses", [])}
-    if (not meta.get("uid") or meta.get("deletionTimestamp") or spec.get("runtimeClassName") != placement["runtimeClassName"]
+    if (not valid_id(meta.get("uid")) or meta.get("deletionTimestamp")
+            or spec.get("runtimeClassName") != placement["runtimeClassName"]
             or set(containers) != MOUNTS.keys() or status.keys() != containers.keys()
-            or not all(c["ready"] and c.get("containerID") for c in status.values())):
+            or not all(c["ready"] is True and valid_id(c.get("containerID")) for c in status.values())):
         raise ValueError("Expected a ready runtime and browser sidecar on the staged runtime class")
     worker = containers[WORKER]
     opt_in = [e.get("value") for e in worker["env"] if e["name"] == "AI_DEV_BROWSER_ALLOW_LOOPBACK_NAV"]
@@ -40,7 +57,8 @@ def snapshot(get, pod, placement):
             raise ValueError("Expected separate writable Nexus and browser mounts")
         claim = get("pvc", volumes[name]["claimName"])
         uid, volume = claim["metadata"].get("uid"), claim["spec"].get("volumeName")
-        if (not uid or not volume or claim["metadata"].get("deletionTimestamp") or claim["status"]["phase"] != "Bound"
+        if (not valid_id(uid) or not valid_id(volume) or claim["metadata"].get("deletionTimestamp")
+                or claim["status"]["phase"] != "Bound"
                 or claim["spec"]["storageClassName"] != placement["storageClass"]):
             raise ValueError("Expected bound claims on the staged storage class")
         claims[name] = {"uid": uid, "volumeName": volume}
@@ -73,25 +91,32 @@ def qualify(root, context, namespace, pod, previous=None):
         result = subprocess.run(command, input=script, check=True, stdout=subprocess.PIPE, timeout=180)
         return json.loads(result.stdout)
 
+    target = {"context": context, "namespace": namespace, "pod": pod,
+              "release": hashlib.sha256(manifest).hexdigest()}
+    if previous is not None:
+        validate_first(previous, target)
     before = snapshot(get, pod, placement)
     uid, claims, _ = before
-    binding = {"context": context, "namespace": namespace, "pod": pod, "claims": claims,
-               "release": hashlib.sha256(manifest).hexdigest()}
+
+    def ensure_unchanged():
+        if before != snapshot(get, pod, placement):
+            raise ValueError("Runtime changed during qualification")
+
     if previous is None:
         phase, run = "first", secrets.token_hex(12)
         if probe(control, "--check-display")["private_display_checked"] is not True:
             raise ValueError("Missing display check")
+        ensure_unchanged()
     else:
-        if (previous.get("phase") != "first" or previous.get("binding") != binding
-                or not previous.get("podUID") or previous["podUID"] == uid
-                or not re.fullmatch("[a-f0-9]{24}", previous.get("run", ""))):
-            raise ValueError("Need the first receipt, a different Pod UID and the same candidate and claims")
+        if previous["binding"]["claims"] != claims:
+            raise ValueError("First-phase claim binding mismatch")
+        if previous["podUID"] == uid:
+            raise ValueError("Replace the Pod first: expected a different Pod UID")
         phase, run = "recreated", previous["run"]
     if probe(profile, phase, run)["phase"] != phase:
         raise ValueError("Unexpected profile check phase")
-    if before != snapshot(get, pod, placement):
-        raise ValueError("Runtime changed during qualification")
-    return {"phase": phase, "run": run, "binding": binding, "podUID": uid}
+    ensure_unchanged()
+    return {"phase": phase, "run": run, "binding": {**target, "claims": claims}, "podUID": uid}
 
 
 def main():

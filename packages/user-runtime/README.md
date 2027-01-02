@@ -487,12 +487,19 @@ python3 -IB "$CANDIDATE/qualify_kubernetes_browser.py" --context "$CONTEXT" \
 ```
 
 The first pass checks display isolation, browser control, takeover,
-handback and revocation, then seeds two synthetic profiles. The second
-reuses their marker and requires a new Pod UID with the same release,
-claim UIDs and bound volume names. Both passes verify the two application
-mounts before probing and reject container changes during the check. Only
-the test probes start Chrome. The qualifier never replaces resources or
-reads Secrets. Test controller ingress and mTLS separately.
+handback and revocation, then seeds two synthetic profiles. Both passes
+verify the mounts and compare Pod, container and claim identities before
+and after each probe. Only the test probes start Chrome. The qualifier
+never replaces resources or reads Secrets. Test controller ingress and
+mTLS separately.
+
+Keep the exact same `release.json`, context, namespace and Pod name for
+both passes. The qualifier rejects a mismatch before contacting the
+cluster, even if two releases use the same browser image. For a new
+release, start with a fresh fixture and receipt. A claim binding mismatch
+means a claim UID or bound volume name changed. Investigate storage
+retention before retrying. Only a different Pod UID with the original
+bindings qualifies for the profile recovery probe.
 
 ### Stage a native browser
 

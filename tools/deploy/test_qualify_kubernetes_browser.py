@@ -76,18 +76,29 @@ class QualificationTest(unittest.TestCase):
             (prefix + ["recreated", first["run"]], b"profile"),
         ])
 
-    def test_unchanged_pod_replaced_claim_or_other_receipt_never_execute(self):
+    def test_reject_invalid_receipt_before_contacting_kubernetes(self):
+        first = self.qualify()
+        self.get.reset_mock()
+        self.run.reset_mock()
+        for field, value in (("podUID", ["original"]), ("podUID", True), ("podUID", " original "),
+                             ("run", 42), ("run", ""), ("phase", "recreated"), ("binding", None)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "Invalid first-phase"):
+                self.qualify(dict(first, **{field: value}))
+        for field in ("context", "namespace", "pod", "release"):
+            binding = dict(first["binding"], **{field: "other"})
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                self.qualify(dict(first, binding=binding))
+        self.get.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_unchanged_pod_and_replaced_claim_have_distinct_failures(self):
         first = self.qualify()
         self.run.reset_mock()
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "different Pod UID"):
             self.qualify(first)
         self.pod["metadata"]["uid"] = "replacement"
-        for bad in ({}, dict(first, run=""), dict(first, phase="recreated"),
-                    dict(first, binding=dict(first["binding"], release="other"))):
-            with self.assertRaises(ValueError):
-                self.qualify(bad)
         for volume in self.claims:
-            with patch.dict(self.claims, {volume: "new"}), self.assertRaises(ValueError):
+            with patch.dict(self.claims, {volume: "new"}), self.assertRaisesRegex(ValueError, "claim binding"):
                 self.qualify(first)
         self.run.assert_not_called()
 
@@ -99,7 +110,7 @@ class QualificationTest(unittest.TestCase):
                                 (self.volumes, {"data": self.volumes["browser-profiles"]})]:
             with patch.dict(volumes, change), self.assertRaises(ValueError):
                 self.qualify()
-        with patch.dict(self.volumes, {"data": "replacement"}), self.assertRaisesRegex(ValueError, "same candidate"):
+        with patch.dict(self.volumes, {"data": "replacement"}), self.assertRaisesRegex(ValueError, "claim binding"):
             self.qualify(first)
         self.run.assert_not_called()
 
@@ -125,7 +136,7 @@ class QualificationTest(unittest.TestCase):
         self.get.assert_not_called()
         self.run.assert_not_called()
 
-    def test_probe_failure_or_mid_check_restart_produces_no_receipt(self):
+    def test_probe_failure_produces_no_receipt(self):
         self.run.side_effect = subprocess.CalledProcessError(1, "kubectl")
         with self.assertRaises(subprocess.CalledProcessError):
             self.qualify()
@@ -135,10 +146,18 @@ class QualificationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.qualify()
 
-        def restart(*args, **kwargs):
-            self.pod["status"]["containerStatuses"][0]["containerID"] = "new"
-            return self.probe(*args, **kwargs)
+    def test_runtime_drift_stops_before_next_probe_or_receipt(self):
+        for target, key in [(self.pod["metadata"], "uid"), (self.claims, "browser-profiles"),
+                            (self.pod["status"]["containerStatuses"][0], "containerID")]:
+            for script, expected_calls in [(b"control", 1), (b"profile", 2)]:
+                def restart(*args, **kwargs):
+                    if kwargs["input"] == script:
+                        target[key] = "new"
+                    return self.probe(*args, **kwargs)
 
-        self.run.side_effect = restart
-        with self.assertRaisesRegex(ValueError, "changed during"):
-            self.qualify()
+                with self.subTest(key=key, script=script), patch.dict(target):
+                    self.run.reset_mock()
+                    self.run.side_effect = restart
+                    with self.assertRaisesRegex(ValueError, "changed during"):
+                        self.qualify()
+                    self.assertEqual(self.run.call_count, expected_calls)
