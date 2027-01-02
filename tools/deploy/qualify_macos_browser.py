@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from urllib.request import ProxyHandler, build_opener
+from xml.parsers.expat import ExpatError
 
 
 PLIST = "com.sudoprivacy.owner-browser.plist"
@@ -162,14 +163,14 @@ def owns_listeners(pid, addresses):
             and sorted(row[1:] for row in fields if row.startswith(b"n")) == sorted(addresses))
 
 
-def verify_running(job):
+def verify_running(job, *, source=None):
     args = job["ProgramArguments"]
     key = f"gui/{os.getuid()}/" + job["Label"]
-    pid = job_pid(key, args)
+    pid = job_pid(key, args, source=source)
     addresses = listeners(args)
     if not pid or not owns_listeners(pid, addresses):
         raise ValueError("Expected the desktop worker to own exactly the staged listeners")
-    if job_pid(key, args) != pid or os.stat("/dev/console").st_uid != os.getuid():
+    if job_pid(key, args, source=source) != pid or os.stat("/dev/console").st_uid != os.getuid():
         raise ValueError("Browser job or desktop changed during verification")
 
 
@@ -199,9 +200,44 @@ def installed_job(candidate):
     return native, job
 
 
+def check_login_override(scope, label):
+    # launchd can disable a login item independently of its plist. Do not
+    # log the other services in this user's bootstrap domain.
+    raw = subprocess.check_output(["/bin/launchctl", "print-disabled", scope],
+                                  stderr=subprocess.PIPE, timeout=8)
+    block = re.search(rb"(?ms)^\s*disabled services = \{(.*?)^\s*\}", raw)
+    if not block:
+        raise ValueError("Cannot verify the desktop login policy")
+    target = b'"' + os.fsencode(label) + b'"'
+    for line in block[1].splitlines():
+        if line.strip().startswith(target) and line.split() != [target, b"=>", b"enabled"]:
+            raise ValueError("The browser login item is disabled or has an unknown override")
+
+
+def login_item(job):
+    # A temporary bootstrap with identical arguments disappears on logout.
+    # Accept a per-user or a managed system login item, never competing copies.
+    paths = [base / "Library/LaunchAgents" / PLIST for base in (Path.home(), Path("/"))]
+    items = [p for p in paths if p.is_symlink() or p.exists()]
+    if len(items) != 1:
+        raise ValueError("Expected one persistent browser login item")
+    path = items[0]
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise ValueError("Expected a regular browser login item")
+    try:
+        current = plistlib.dumps(plistlib.loads(path.read_bytes()))
+    except (plistlib.InvalidFileException, ExpatError, TypeError, ValueError, OverflowError):
+        raise ValueError("Invalid browser login item") from None
+    if current != plistlib.dumps(job):
+        raise ValueError("Browser login item differs from the release")
+    return path
+
+
 def verify_installed(candidate):
     _, job = installed_job(candidate)
-    verify_running(job)
+    source = login_item(job)
+    check_login_override(f"gui/{os.getuid()}", job["Label"])
+    verify_running(job, source=source)
 
 
 def idle(root):
@@ -306,7 +342,7 @@ if __name__ == "__main__":
         except (OSError, KeyError, IndexError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             reason = str(exc) if type(exc) is ValueError else "Unable to verify the installed desktop worker"
             parser.exit(1, reason + "\n")
-        print("PASS installed Aqua worker matches staged adapter files, SDK pin, arguments, identity and listeners")
+        print("PASS installed Aqua worker matches staged adapter files, SDK pin, login item, arguments, identity and listeners")
         sys.exit(0)
     if not args.chrome.is_absolute() or not args.chrome.is_file() or not os.access(args.chrome, os.X_OK):
         parser.error("Choose the installed Chrome executable")

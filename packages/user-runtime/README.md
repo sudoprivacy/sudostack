@@ -308,14 +308,18 @@ desktop user** from the verified candidate directory.
 python3 -IB qualify_macos_browser.py --installed
 ```
 
-This compares installed adapter files, the SDK revision from the venv's
-distribution metadata and the loaded Aqua job's arguments with the release. It checks that the same process under the
-browser UID owns exactly the expected listeners, including the private
-controller address if configured. A different profile path, missing
-listener or restart during the check fails verification. The check does
-not start a job, contact a listener, open credentials or inspect profiles.
-It verifies the files on disk and the job configuration. Restart a worker
-after updating its code so it loads those files.
+The check compares the adapter files and installed SDK revision with the
+release. It requires one matching login item in the desktop user's or
+system-wide LaunchAgents directory. It rejects a disabled item and checks
+that the running job was loaded from that same file with the expected
+arguments. This catches changes to the next login's profile path or startup
+policy even while the current process is healthy.
+
+The same process under the browser UID must own exactly the expected
+listeners, including the private controller address if configured. The
+check does not start a job, contact a listener, open credentials or inspect
+profiles. Restart a worker after updating its code so it loads those
+files. Verify automatic startup separately after an actual desktop login.
 
 Then repeat the identity check **as the managed engine account** with its
 normal groups and the browser desktop still active.

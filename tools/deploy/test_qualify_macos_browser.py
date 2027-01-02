@@ -118,10 +118,71 @@ class BrowserQualificationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exactly one"):
                 probe.check_installed_sdk(root, pin)
 
+    def test_installed_check_binds_loaded_job_to_the_persistent_login_item(self):
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(Path, "home", return_value=Path(folder).resolve()),
+              patch.object(probe, "installed_job", return_value=(self.native, self.job)),
+              patch.object(probe.os, "getuid", return_value=501, create=True),
+              patch.object(probe.subprocess, "check_output", return_value=b'disabled services = {\n}\n')):
+            source = Path.home() / "Library/LaunchAgents" / probe.PLIST
+            source.parent.mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                probe.verify_installed(Path(folder))
+            source.write_bytes(b"<?xml version='1.0'?><plist><dict>")
+            with self.assertRaisesRegex(ValueError, "Invalid browser login item"):
+                probe.verify_installed(Path(folder))
+            for alternate in (dict(self.job, RunAtLoad=False),
+                              dict(self.job, KeepAlive=False),
+                              dict(self.job, ProgramArguments=[v.replace("/profiles", "/another")
+                                                               for v in self.job["ProgramArguments"]]),
+                              dict(self.job, EnvironmentVariables={"HOME": "/another"})):
+                source.write_bytes(plistlib.dumps(alternate))
+                with self.assertRaises(ValueError):
+                    probe.verify_installed(Path(folder))
+            source.write_bytes(plistlib.dumps(self.job, fmt=plistlib.FMT_BINARY))
+            with patch.object(probe, "verify_running") as running:
+                probe.verify_installed(Path(folder))
+                running.assert_called_once_with(self.job, source=source)
+            other = source.with_name("elsewhere")
+            source.rename(other)
+            source.symlink_to(other)
+            with self.assertRaises(ValueError):
+                probe.verify_installed(Path(folder))
+
+    def test_login_override_is_specific_to_the_loaded_label_and_fails_closed(self):
+        label = self.job["Label"]
+        for raw, valid in [
+            ('disabled services = {\n}', True),
+            ('disabled services = {\n "' + label + '.other" => disabled\n}', True),
+            ('disabled services = {\n "' + label + '" => enabled\n}', True),
+            ('disabled services = {\n "' + label + '" => disabled\n}', False),
+            ('disabled services = {\n "' + label + '" => unknown\n}', False),
+            ('unexpected output', False),
+        ]:
+            with (self.subTest(raw=raw),
+                  patch.object(probe.subprocess, "check_output", return_value=raw.encode()) as inspect):
+                if valid:
+                    probe.check_login_override("gui/501", label)
+                else:
+                    with self.assertRaises(ValueError):
+                        probe.check_login_override("gui/501", label)
+                self.assertEqual(inspect.call_args.args[0], ["/bin/launchctl", "print-disabled", "gui/501"])
+
+    def test_loaded_source_must_match_before_and_after_listener_check(self):
+        path = Path("/Users/test/Library/LaunchAgents") / probe.PLIST
+        with (patch.object(probe.os, "getuid", return_value=501, create=True),
+              patch.object(probe.os, "stat", return_value=SimpleNamespace(st_uid=501)),
+              patch.object(probe, "owns_listeners", return_value=True),
+              patch.object(probe, "job_pid", return_value=123) as pid):
+            probe.verify_running(self.job, source=path)
+            self.assertEqual([call.kwargs.get("source") for call in pid.call_args_list], [path, path])
+
     def test_installed_probe_only_reads_package_files_and_rejects_drift(self):
         lookup = SimpleNamespace(getpwnam=lambda name: SimpleNamespace(pw_uid=501))
         with (tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {"pwd": lookup}),
               patch.object(probe.os, "getuid", return_value=501, create=True) as uid,
+              patch.object(probe, "login_item", return_value=Path(folder) / probe.PLIST),
+              patch.object(probe, "check_login_override"),
               patch.object(probe, "verify_running") as running):
             root = Path(folder).resolve()
             native = dict(self.native, root=str(root), aiDevBrowser="a" * 40)
@@ -134,7 +195,7 @@ class BrowserQualificationTest(unittest.TestCase):
             files = {"adapter/container_serve.py": b"approved", "checks/verify_control.py": b"test"}
             with patch.object(probe, "release_files", return_value=(native, job, files)):
                 probe.verify_installed(root)
-                running.assert_called_once_with(job)
+                running.assert_called_once_with(job, source=Path(folder) / probe.PLIST)
                 running.reset_mock()
                 native["aiDevBrowser"] = "b" * 40
                 with self.assertRaisesRegex(ValueError, "revision"):
