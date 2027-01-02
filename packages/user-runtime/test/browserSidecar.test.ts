@@ -290,6 +290,74 @@ void test('browser image drift under an unchanged Pod UID and spec annotation bl
   assert.equal((await service.inspect('alice')).isDrifted, false)
 })
 
+void test('an admitted worker inheriting the cohost identity never reaches authenticated readiness', async t => {
+  const { kube, issue } = setup(t)
+  await issue('alice')
+  const write = kube.resources.write
+  kube.resources.write = async (...args) => {
+    const receipt = await write(...args)
+    if (args[0].kind === 'Pod') {
+      const stored = structuredClone(kube.objects.get('pod:' + userPodName('alice'))!)
+      const worker = (stored.spec!.containers as { securityContext: Record<string, unknown> }[])[1]!
+      delete worker.securityContext.runAsUser
+      kube.objects.set('pod:' + userPodName('alice'), stored)
+    }
+    return receipt
+  }
+  let checks = 0
+  const service = new UserPodService(options, kube.resources, async () => { checks++ })
+  t.after(() => service.close())
+  await assert.rejects(service.resolve('alice'), /browser process isolation/)
+  assert.equal(checks, 0)
+})
+
+void test('both observed browser roles stay isolated across discovery, cache reuse and upgrade', async t => {
+  const { kube, controller, issue } = setup(t)
+  await issue('alice')
+  const service = controller()
+  await service.resolve('alice')
+  const name = userPodName('alice')
+  const pod = kube.objects.get('pod:' + name)!
+  const spec = pod.spec!
+  const [runtime, worker] = spec.containers as { securityContext: Record<string, unknown> }[]
+  const setupContainer = (spec.initContainers as { securityContext: Record<string, unknown> }[])[0]!
+  const base = spec.securityContext as { runAsUser: number; runAsGroup: number }
+  const browser = worker!.securityContext
+  const isolated = /browser process isolation/
+  for (const [container, change] of [
+    [runtime!, { runAsUser: browser.runAsUser }], [setupContainer, { runAsGroup: browser.runAsGroup }],
+    [worker!, { runAsGroup: base.runAsGroup }], [worker!, { runAsNonRoot: false }],
+    [worker!, { privileged: true }], [runtime!, { allowPrivilegeEscalation: true }],
+    [runtime!, { capabilities: { drop: [] } }], [worker!, { readOnlyRootFilesystem: false }],
+    [worker!, { seccompProfile: { type: 'Unconfined' } }],
+    [worker!, { capabilities: { drop: ['ALL'], add: ['SETUID'] } }],
+  ] as const) {
+    const context = container.securityContext
+    container.securityContext = { ...context, ...change }
+    assert.throws(() => checkPodStorage(name, spec), isolated)
+    container.securityContext = context
+  }
+  runtime!.securityContext = { ...runtime!.securityContext, runAsUser: base.runAsUser, privileged: false }
+  assert.equal(checkPodStorage(name, spec), 'local')
+  const identity = (uid: number, gid: number) => ({ linux: { uid, gid, supplementalGroups: [base.runAsGroup] } })
+  const user = identity(Number(browser.runAsUser), Number(browser.runAsGroup))
+  const entry = { name: 'ai-dev-browser-worker', imageID: 'runtime-id', user }
+  pod.status!.containerStatuses = [entry]
+  for (const [field, name] of [['containerStatuses', 'runtime'], ['initContainerStatuses', 'configuration']] as const) {
+    assert.throws(() => checkPodStorage(pod.metadata.name, spec, { [field]: [{ name, user }] }), isolated)
+  }
+  assert.equal(await service.resolve('alice'), await service.find('alice'))
+  entry.user = identity(base.runAsUser, base.runAsGroup)
+  const writes = kube.writes.length
+  for (const client of [service, controller()]) {
+    await assert.rejects(client.find('alice'), isolated)
+    await assert.rejects(client.resolve('alice'), isolated)
+    await assert.rejects(client.inspectStorage('alice'), isolated)
+  }
+  await assert.rejects(service.upgrade('alice', async () => assert.fail('must not drain')), isolated)
+  assert.equal(kube.writes.slice(writes).filter(w => w.kind === 'pod').length, 0)
+})
+
 void test('a worker image changed at admission cannot pass readiness', async t => {
   const { kube, controller, issue } = setup(t)
   await issue('alice')
@@ -303,7 +371,7 @@ void test('a worker image changed at admission cannot pass readiness', async t =
   await assert.rejects(controller().resolve('alice'), UserRuntimeUpdateRequiredError)
 })
 
-for (const change of ['image', 'cohost', 'class', 'uid', 'deleting', 'unready']) {
+for (const change of ['image', 'cohost', 'class', 'uid', 'deleting', 'unready', 'browser-user']) {
   void test(`readiness must not publish a changed Pod (${change})`, async t => {
     const { kube, issue } = setup(t)
     await issue('alice')
@@ -315,12 +383,16 @@ for (const change of ['image', 'cohost', 'class', 'uid', 'deleting', 'unready'])
       if (change === 'uid') current.metadata.uid = randomUUID()
       if (change === 'deleting') current.metadata.deletionTimestamp = new Date().toISOString()
       if (change === 'unready') current.status!.conditions = []
+      if (change === 'browser-user') current.status!.containerStatuses = [
+        { name: 'ai-dev-browser-worker', imageID: 'worker-id', user: { linux: { uid: 1000, gid: 1000 } } },
+      ]
       if (change === 'class') current.spec!.runtimeClassName = 'other'
       if (change === 'cohost') (current.spec!.containers as { image: string }[])[0]!.image = 'cohost:different'
       kube.objects.set(key, change === 'image' ? replaceWorker(current, image('b')) : current)
     })
     t.after(() => service.close())
-    await assert.rejects(service.resolve('alice'), /identity changed|explicit runtime upgrade|no longer ready/)
+    await assert.rejects(service.resolve('alice'), change === 'browser-user' ? /browser process isolation/ :
+      /identity changed|explicit runtime upgrade|no longer ready/)
     assert.equal(checks, 1)
   })
 }

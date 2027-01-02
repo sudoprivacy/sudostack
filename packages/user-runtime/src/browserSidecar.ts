@@ -3,8 +3,8 @@ import { checkRuntimeData, runtimeDataMount, storageReferences } from './runtime
 import { controllerMount, controllerVolume, podAddress } from './browserController.js'
 import { z } from 'zod'
 import type { K8sResource } from './k8sResources.js'
+import { browserWorkerName, browserUser, browserSeccomp, checkBrowserProcesses } from './runtimeIsolation.js'
 
-export const browserWorkerName = 'ai-dev-browser-worker'
 const workerTokens = new Map([
   ['AI_DEV_BROWSER_WORKER_HOST_TOKEN', 'host-token'],
   ['AI_DEV_BROWSER_WORKER_AI_TOKEN', 'ai-token'],
@@ -57,9 +57,9 @@ export function browserSidecar(name: string, options: BrowserSidecar, imagePullP
     container: {
       name: browserWorkerName, image: options.image, imagePullPolicy,
       securityContext: {
-        runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, allowPrivilegeEscalation: false,
+        runAsNonRoot: true, runAsUser: browserUser, runAsGroup: browserUser, allowPrivilegeEscalation: false,
         readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] },
-        seccompProfile: { type: 'Localhost', localhostProfile: 'mosswork/browser.json' },
+        seccompProfile: { type: 'Localhost', localhostProfile: browserSeccomp },
       },
       env: [
         ...Array.from(workerTokens, ([name, key]) => ({ name, valueFrom: { secretKeyRef: { name: resource, key } } })),
@@ -97,6 +97,7 @@ const attachments = z.array(z.object({
 }))
 const containers = z.array(z.object({
   name: z.string(), targetContainerName: z.string().optional(),
+  securityContext: z.unknown().optional(),
   env: z.array(z.object({ name: z.string(), value: z.string().optional(), valueFrom: z.object({
     secretKeyRef: z.object({ name: z.string(), key: z.string(), optional: z.boolean().optional() }).optional(),
     fieldRef: z.object({ fieldPath: z.string() }).optional(),
@@ -121,7 +122,8 @@ function checkWorkerTokens(resource: string, worker: z.infer<typeof containers>[
 }
 
 /** Discovery and rollback also see previous releases. Validate observed mounts, independently of desired options. */
-export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spec']>): false | 'local' | 'controller' {
+export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spec']>,
+  status?: K8sResource['status']): false | 'local' | 'controller' {
   const volumes = attachments.parse(spec.volumes)
   const claims = volumes.filter(v => v.persistentVolumeClaim)
   const data = claims.find(v => v.name === runtimeDataMount.name)?.persistentVolumeClaim
@@ -153,6 +155,7 @@ export function checkPodStorage(name: string, spec: NonNullable<K8sResource['spe
   // mount or a shared process namespace defeats that isolation even when
   // the profile claim itself belongs to the right Agent environment.
   if (!sidecar) throw new Error('Unexpected browser storage or namespace sharing')
+  checkBrowserProcesses(spec.securityContext, all, status)
   checkWorkerTokens(resource, sidecar)
   const env = sidecar.env ?? []
   const ips = env.filter(e => e.name === podAddress)

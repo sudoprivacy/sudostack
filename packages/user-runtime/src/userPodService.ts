@@ -1,6 +1,7 @@
 import { runtimeDataMount, setupContainerName } from './runtimeData.js'
 import { checkControllerIdentity, checkControllerService, controllerService } from './browserController.js'
-import { BrowserSidecarSchema, browserWorkerName, browserResourceName, browserSidecar, checkBrowserTokens, checkPodStorage, type BrowserSidecar } from './browserSidecar.js'
+import { BrowserSidecarSchema, browserResourceName, browserSidecar, checkBrowserTokens, checkPodStorage, type BrowserSidecar } from './browserSidecar.js'
+import { browserWorkerName, runtimeUser } from './runtimeIsolation.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { BlockList, isIPv4, isIPv6 } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -253,7 +254,7 @@ function userPodManifests(ownerId: string, options: UserPodOptions) {
   const spec = {
     automountServiceAccountToken: false, restartPolicy: 'Always',
     runtimeClassName: options.runtimeClassName ?? 'gvisor',
-    securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000 },
+    securityContext: { runAsNonRoot: true, runAsUser: runtimeUser, runAsGroup: runtimeUser, fsGroup: runtimeUser },
     containers: [container, ...(browser ? [browser.container] : []), ...(options.egressAnalyzer ? [{
       name: 'egress-analyzer', image: options.egressAnalyzer.image,
       imagePullPolicy: options.imagePullPolicy ?? 'IfNotPresent',
@@ -405,7 +406,7 @@ export class UserPodService {
       if (!owner || name !== userPodName(owner, allocation)) throw new RuntimeBindingChangedError('User Pod belongs to another owner')
       if (!resource.spec) throw new RuntimeBindingChangedError('User Pod data volume is unavailable')
       try {
-        checkPodStorage(name, resource.spec)
+        checkPodStorage(name, resource.spec, resource.status)
       } catch (cause) {
         // A different storage binding cannot be repaired by retrying credential issuance.
         throw new RuntimeBindingChangedError(cause instanceof Error ? cause.message : 'Invalid Pod storage', { cause })

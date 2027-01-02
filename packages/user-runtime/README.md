@@ -384,6 +384,13 @@ before enabling a placement. Staging issues no credentials and changes no ACLs.
 
 Inspect the admitted Pod before sending work. The controller compares
 the runtime class and both image references with the selected release.
+It resolves the effective UID and primary GID from Pod and container
+settings for cohost, configuration and the browser. It also checks the
+initial process identities when the kubelet reports them. The browser
+runs as 10001 and the two Nexus processes run as 1000. They may share
+the volume group. All three must drop all capabilities and prohibit
+privilege escalation. The browser requires a read-only root and its
+assigned seccomp profile. A mismatch blocks admission and reuse.
 It checks the two worker token references against this allocation’s Secret
 and their assigned roles. Missing, duplicated, optional or swapped bindings
 prevent discovery, reuse and upgrade. The Pod check reads references only.
