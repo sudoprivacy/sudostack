@@ -115,11 +115,13 @@ def isolated_job(job, native, root, port, env):
     prefix = native["root"] + "/"
     for name in ("venv/bin/python3", "adapter/container_serve.py", "profiles", "credentials", "run"):
         args[args.index(prefix + name)] = sys.executable if name == "venv/bin/python3" else str(root / name)
-    # Copy no job-wide environment, sockets or paths from the deployed service.
+    # Aqua supplies the login account's HOME and default keychain. Only the
+    # probe clients need a private HOME. Never copy the caller's HOME to Chrome.
+    worker_env = {k: v for k, v in env.items() if k != "HOME"}
     return {
         "Label": job["Label"] + ".test-" + secrets.token_hex(10),
         "LimitLoadToSessionType": "Aqua", "RunAtLoad": True, "Umask": job["Umask"],
-        "ProgramArguments": args, "WorkingDirectory": str(root), "EnvironmentVariables": env,
+        "ProgramArguments": args, "WorkingDirectory": str(root), "EnvironmentVariables": worker_env,
         "StandardErrorPath": str(root / "stderr.log"), "StandardOutPath": str(root / "stdout.log"),
     }
 

@@ -28,7 +28,8 @@ class BrowserQualificationTest(unittest.TestCase):
         launch = probe.isolated_job(self.job, self.native, Path("/private/tmp/demo"), 59102, self.env)
         args = launch["ProgramArguments"]
         self.assertNotEqual(launch["Label"], self.job["Label"])
-        self.assertEqual(launch["EnvironmentVariables"], self.env)
+        self.assertEqual(launch["EnvironmentVariables"], {"AI_DEV_BROWSER_ALLOW_LOOPBACK_NAV": "1"})
+        self.assertEqual(self.env["HOME"], "/private/tmp/demo/home")
         self.assertNotIn("Sockets", launch)
         self.assertNotIn("KeepAlive", launch)
         self.assertIn("--controller-ip", self.job["ProgramArguments"])

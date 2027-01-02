@@ -272,8 +272,10 @@ Verify the release and the wheel against the approved build before running.
 ```
 
 The check creates a temporary Aqua job on a random loopback port. It uses
-new test credentials, a private home and empty profiles. It drops the private
-controller listener even when the candidate enables it. The two checks come
+new test credentials and empty profiles. The worker inherits the Aqua account's
+home directory so Chrome can use the system keychain, just as it does at login.
+Only the probe clients override `HOME`. The job drops the private controller
+listener even when the candidate enables it. The two checks come
 from the same Enterprise revision as the adapter. They exercise browser input,
 file transfer, handoff and revocation, then restart the worker and verify that
 only the intended Agent profiles retained the test cookies. The job is unloaded
