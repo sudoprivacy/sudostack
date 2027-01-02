@@ -59,20 +59,40 @@ def verify_tree(snapshot, root, engine):
         raise ValueError("Expected exactly one nexusd-cluster under the managed job")
 
 
+def storage_snapshot(base, browser):
+    """Validate the path from the filesystem root before trusting private directories."""
+    engine = os.getuid()
+    snapshot = {}
+    for directory in (*reversed(base.parents), base):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Expected a direct browser installation path")
+        # An owner can restore write access. A writable parent can replace
+        # its child even when the child itself is read-only to the engine.
+        sticky_parent = directory != base and info.st_mode & stat.S_ISVTX
+        if info.st_uid == engine or (os.access(directory, os.W_OK) and not sticky_parent):
+            raise ValueError("The engine can modify the browser installation path")
+        snapshot[directory] = info
+    for name in ("profiles", "run"):
+        directory = base / name
+        info = directory.lstat()
+        if (info.st_uid != browser or not stat.S_ISDIR(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise ValueError("Expected private browser-owned directories")
+        snapshot[directory] = info
+    if os.path.samestat(snapshot[base / "profiles"], snapshot[base / "run"]):
+        raise ValueError("Expected distinct profile and run directories")
+    return snapshot
+
+
 def verify_storage(root, browser):
     """Check the installed directories as the engine, without enumerating their contents."""
     base = Path(root) if isinstance(root, str) else Path()
-    if not base.is_absolute() or len(base.parts) < 3 or ".." in base.parts:
+    if (not base.is_absolute() or len(base.parts) < 3 or ".." in base.parts
+            or str(base) != root or root.startswith("//")):
         raise ValueError("Expected the staged native install root")
-    if os.access(base, os.W_OK):
-        raise ValueError("The engine can modify the browser installation")
+    before = storage_snapshot(base, browser)
     for path in (base / "profiles", base / "run"):
-        # Require positive evidence of a real browser directory. A missing
-        # mount or an inaccessible ancestor is not proof of isolation.
-        before = path.lstat()
-        if (before.st_uid != browser or not stat.S_ISDIR(before.st_mode)
-                or stat.S_IMODE(before.st_mode) != 0o700):
-            raise ValueError("Expected private browser-owned directories")
         # ACLs can grant individual rights even with mode 0700. Checking
         # combined flags would miss a grant of just one of those rights.
         if any(os.access(path, right) for right in (os.R_OK, os.W_OK, os.X_OK)):
@@ -84,9 +104,11 @@ def verify_storage(root, browser):
         else:
             os.close(fd)
             raise ValueError("Engine can open private browser storage")
-        after = path.lstat()
-        if (not os.path.samestat(before, after) or before.st_uid != after.st_uid
-                or before.st_mode != after.st_mode):
+    after = storage_snapshot(base, browser)
+    for path, old in before.items():
+        new = after[path]
+        if (not os.path.samestat(old, new) or old.st_uid != new.st_uid
+                or old.st_gid != new.st_gid or old.st_mode != new.st_mode):
             raise ValueError("Browser storage changed during verification")
 
 

@@ -332,11 +332,14 @@ Run the check before assigning browser work to the Agent.
 python3 -IB verify_macos_browser.py --engine-label "$OPS_LABEL" --as-engine < native.json
 ```
 
-The engine must be able to inspect the directory metadata but must not
-be able to modify the installation root or read, write, search or open
-`profiles` or `run`. Each directory must belong to the browser user with
-mode 0700. A missing directory, inaccessible parent, identity mismatch or
-job restart leaves the check unverified. Keep private data closed and
+Use a direct installation path without symlinks. The engine must be able
+to inspect directory metadata but cannot own or replace any component of
+that path, or write to the installation root. The probe checks the path
+before and after testing access. The browser user must own two distinct
+directories, `profiles` and `run`, each with mode 0700. The engine must
+have no read, write, search or open access to either directory. A missing
+directory, inaccessible parent, identity mismatch or job restart leaves
+the check unverified. Keep private data closed and
 inspect the installation as the browser user if that happens. The probe
 never lists profiles, opens files in those directories or changes accounts.
 Check live browser control and the private mTLS route separately.

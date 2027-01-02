@@ -88,53 +88,92 @@ class EngineStorageTests(unittest.TestCase):
     root = "/opt/owner-browser"
 
     @staticmethod
-    def info(mode=stat.S_IFDIR | 0o700, owner=501, inode=17):
-        return SimpleNamespace(st_uid=owner, st_mode=mode, st_dev=1, st_ino=inode)
+    def info(mode=stat.S_IFDIR | 0o700, owner=501, inode=17, group=20):
+        return SimpleNamespace(st_uid=owner, st_gid=group, st_mode=mode, st_dev=1, st_ino=inode)
+
+    def setUp(self):
+        base = Path(self.root)
+        self.layout = {
+            directory: self.info(stat.S_IFDIR | 0o755, owner=0, inode=i)
+            for i, directory in enumerate((*base.parents, base), 1)
+        }
+        self.layout[base / "profiles"] = self.info()
+        self.layout[base / "run"] = self.info(inode=18)
+        self.start_patch(os, "getuid", return_value=387)
+        self.start_patch(Path, "lstat", autospec=True, side_effect=self.layout.__getitem__)
+        self.access = self.start_patch(os, "access", return_value=False)
+        self.opened = self.start_patch(os, "open", side_effect=PermissionError)
+
+    def start_patch(self, obj, name, **options):
+        patcher = patch.object(obj, name, **options)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
 
     def test_probes_each_permission_without_opening_profile_contents(self):
-        with (patch.object(Path, "lstat", return_value=self.info()),
-              patch.object(os, "access", return_value=False) as access,
-              patch.object(os, "open", side_effect=PermissionError) as opened):
-            check.verify_storage(self.root, 501)
-            for child in ("profiles", "run"):
-                path = Path(self.root, child)
-                for mode in (os.R_OK, os.W_OK, os.X_OK):
-                    access.assert_any_call(path, mode)
-                opened.assert_any_call(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            self.assertEqual(opened.call_count, 2)
+        check.verify_storage(self.root, 501)
+        for child in ("profiles", "run"):
+            path = Path(self.root, child)
+            for mode in (os.R_OK, os.W_OK, os.X_OK):
+                self.access.assert_any_call(path, mode)
+            self.opened.assert_any_call(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.assertEqual(self.opened.call_count, 2)
 
-    def test_a_single_extra_right_or_a_writable_install_root_rejects_the_check(self):
-        for name, right in [("", os.W_OK)] + [
-            (child, mode) for child in ("run", "profiles") for mode in (os.R_OK, os.W_OK, os.X_OK)
+    def test_a_single_extra_right_or_a_writable_install_path_rejects_the_check(self):
+        base = Path(self.root)
+        for name, right in [(base.parent, os.W_OK), (base, os.W_OK)] + [
+            (base / child, mode) for child in ("run", "profiles") for mode in (os.R_OK, os.W_OK, os.X_OK)
         ]:
-            def access(path, mode):
-                return path == Path(self.root, name) and mode == right
-
-            with (self.subTest(name=name, right=right),
-                  patch.object(Path, "lstat", return_value=self.info()),
-                  patch.object(os, "access", side_effect=access),
-                  patch.object(os, "open", side_effect=PermissionError),
-                  self.assertRaises(ValueError)):
+            self.access.side_effect = lambda path, mode: path == name and mode == right
+            with self.subTest(name=name, right=right), self.assertRaises(ValueError):
                 check.verify_storage(self.root, 501)
 
-    def test_directory_can_neither_be_missing_nor_replaced_nor_shared(self):
-        for value in (None, "", "/", "relative", "/root/../wrong", []):
+    def test_an_engine_owned_or_redirected_path_is_unsafe_even_if_read_only(self):
+        base = Path(self.root)
+        for directory in (base, base.parent):
+            for wrong in (self.info(stat.S_IFDIR | 0o555, owner=387), self.info(stat.S_IFLNK | 0o777)):
+                with (self.subTest(directory=directory, info=wrong), patch.dict(self.layout, {directory: wrong}),
+                      self.assertRaises(ValueError)):
+                    check.verify_storage(self.root, 501)
+        self.opened.assert_not_called()
+
+    def test_a_sticky_ancestor_protects_a_non_engine_owned_installation(self):
+        base = Path(self.root)
+        self.layout[base.parent] = self.info(stat.S_IFDIR | 0o1777, owner=0)
+        self.access.side_effect = lambda path, mode: path == base.parent and mode == os.W_OK
+        check.verify_storage(self.root, 501)
+        self.layout[base] = self.info(stat.S_IFDIR | 0o555, owner=387)
+        with self.assertRaises(ValueError):
+            check.verify_storage(self.root, 501)
+
+    def test_directory_can_neither_be_missing_nor_redirected_nor_shared(self):
+        for value in (None, "", "/", "relative", "/root/../wrong", [], "//foo/bar", "/foo/./bar", "/foo/bar/"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 check.verify_storage(value, 501)
         for wrong in (self.info(owner=387), self.info(stat.S_IFLNK | 0o700),
                       self.info(stat.S_IFDIR | 0o750), self.info(stat.S_IFREG | 0o700),
-                      self.info(inode=18), FileNotFoundError(), PermissionError()):
-            with (self.subTest(info=wrong), patch.object(os, "access", return_value=False),
-                  patch.object(os, "open", side_effect=PermissionError),
-                  patch.object(Path, "lstat", side_effect=[self.info(), wrong, self.info(), self.info()]),
-                  self.assertRaises((ValueError, OSError))):
+                      self.info(inode=18)):
+            with (self.subTest(info=wrong), patch.dict(self.layout, {Path(self.root, "profiles"): wrong}),
+                  self.assertRaises(ValueError)):
+                check.verify_storage(self.root, 501)
+        for error in (FileNotFoundError, PermissionError):
+            with patch.object(Path, "lstat", side_effect=error), self.assertRaises(error):
+                check.verify_storage(self.root, 501)
+
+    def test_recheck_covers_ancestors_and_both_directories_after_the_last_probe(self):
+        base = Path(self.root)
+        for path in (base.parent, base, base / "profiles", base / "run"):
+            def replace(directory, flags):
+                if directory == base / "run":
+                    self.layout[path] = self.info(inode=99, owner=self.layout[path].st_uid)
+                raise PermissionError
+
+            self.opened.side_effect = replace
+            with self.subTest(path=path), patch.dict(self.layout), self.assertRaisesRegex(ValueError, "changed"):
                 check.verify_storage(self.root, 501)
 
     def test_unexpected_success_closes_descriptor_and_io_errors_do_not_count_as_denial(self):
-        with (patch.object(Path, "lstat", return_value=self.info()),
-              patch.object(os, "access", return_value=False),
-              patch.object(os, "open", side_effect=[53, OSError("unavailable")]),
-              patch.object(os, "close") as close):
+        self.opened.side_effect = [53, OSError("unavailable")]
+        with patch.object(os, "close") as close:
             with self.assertRaises(ValueError):
                 check.verify_storage(self.root, 501)
             close.assert_called_once_with(53)
