@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import signal
@@ -113,9 +114,31 @@ class BrowserQualificationTest(unittest.TestCase):
             probe.check_installed_sdk(root, pin)
             with self.assertRaisesRegex(ValueError, "revision"):
                 probe.check_installed_sdk(root, "b" * 40)
+            before = site.stat()
             fake = site / "ai_dev_browser-1.0.dist-info"
             fake.mkdir()
             (fake / "METADATA").write_text("Name: ai-dev-browser\nVersion: 1.0+" + pin + "\n")
+            # A fast installation can replace metadata within one clock tick.
+            os.utime(site, ns=(before.st_atime_ns, before.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                probe.check_installed_sdk(root, pin)
+
+    def test_installed_metadata_must_be_local_and_name_the_sdk(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            pin = "b" * 40
+            site = self.installed_venv(root, pin)
+            info = site / "ai_dev_browser-0.1.dist-info"
+            meta = info / "METADATA"
+            meta.write_text("Name: unrelated\nVersion: 0.1+" + pin + "\n")
+            with self.assertRaisesRegex(ValueError, "distribution"):
+                probe.check_installed_sdk(root, pin)
+            meta.rename(root / "outside")
+            meta.symlink_to(root / "outside")
+            with self.assertRaisesRegex(ValueError, "local browser SDK metadata"):
+                probe.check_installed_sdk(root, pin)
+            info.rename(root / "other")
+            info.symlink_to(root / "other", target_is_directory=True)
             with self.assertRaisesRegex(ValueError, "exactly one"):
                 probe.check_installed_sdk(root, pin)
 

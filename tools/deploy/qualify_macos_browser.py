@@ -47,12 +47,25 @@ def check_installed_sdk(install, revision):
     if (len(sites) != 1 or not (venv / "pyvenv.cfg").is_file()
             or not os.access(venv / "bin/python3", os.X_OK)):
         raise ValueError("Expected a single installed browser virtual environment")
-    site = sites[0].resolve(strict=True)
-    packages = list(metadata.distributions(name="ai-dev-browser", path=[str(site)]))
+    site = sites[0]
+    # A replacement can leave the directory mtime unchanged. Enumerate the
+    # wheel metadata on disk without relying on the interpreter's finder cache.
+    if site.resolve(strict=True) != site:
+        raise ValueError("Installed SDK directory must stay inside the browser environment")
+    packages = [path for path in site.iterdir()
+                if re.fullmatch(r"ai[-_.]dev[-_.]browser(?:-.*)?\.(?:dist|egg)-info", path.name, re.I)]
     module = site / "ai_dev_browser/__init__.py"
-    if len(packages) != 1 or not module.is_file() or module.resolve() != module:
+    if (len(packages) != 1 or packages[0].is_symlink() or not packages[0].is_dir()
+            or not module.is_file() or module.resolve() != module):
         raise ValueError("Expected exactly one installed ai-dev-browser package")
-    check_sdk(packages[0], revision)
+    info = packages[0]
+    if not (info / "METADATA").is_file() or any((info / name).is_symlink()
+                                                for name in ("METADATA", "direct_url.json")):
+        raise ValueError("Expected local browser SDK metadata")
+    dist = metadata.Distribution.at(info)
+    if re.sub(r"[-_.]+", "-", dist.name or "").lower() != "ai-dev-browser":
+        raise ValueError("Unexpected browser SDK distribution")
+    check_sdk(dist, revision)
 
 
 def release_files(candidate):
