@@ -7,7 +7,8 @@ way; only which mounts count as egress differs by form.
 
 | Concern | Lives in |
 |---|---|
-| Behaviour: hook, planes, detectors, redaction, policy | nexus-vfs `rust/egress_gate` |
+| Mount hook, planes and lifecycle | nexus-vfs `rust/egress_gate` |
+| Reusable classification and redaction | nexus-vfs `rust/egress_core` and the [worker filter](../../crates/egress-filter/README.md) |
 | Session runtime carrying it | sudocode `nexusd-cohost`, which forwards `egress-gate` / `egress-gate-presidio` to `nexus-cluster` and composes its default service set, so the gate arrives with the feature |
 | Shared assembly: policy contract, storage, delivery, analyzer image, acceptance | here and `packages/egress-policy`, `packages/user-runtime` |
 | Authenticated policy administration and UI | Moss |
