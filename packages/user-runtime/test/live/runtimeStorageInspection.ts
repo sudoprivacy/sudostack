@@ -1,6 +1,7 @@
 /** Inspect one existing owner allocation through the actual Kubernetes reader. */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { browserResourceName } from '../../src/browserSidecar.js'
 import { buildKubectlBaseArgs, readK8sResource } from '../../src/k8sResources.js'
 import { UserPodService, userPodName, type UserPodOptions } from '../../src/userPodService.js'
 
@@ -13,7 +14,8 @@ let forbiddenCalls = 0
 const refuse = async () => { forbiddenCalls++; throw new Error('Storage inspection requires only resource reads') }
 const service = new UserPodService(input.options, {
   read: async (kind, requested) => {
-    assert((kind === 'pvc' || kind === 'pod') && requested === name)
+    assert((kind === 'pvc' || kind === 'pod') && (requested === name ||
+      (kind === 'pvc' && input.options.browser && requested === browserResourceName(name))))
     reads.push(kind)
     return readK8sResource(base, kind, requested)
   },
@@ -25,7 +27,11 @@ try {
   assert(observed.pvc.resourceVersion && observed.pod.resourceVersion)
   assert.equal(observed.pvc.deletionTimestamp, null)
   assert.equal(observed.pod.deletionTimestamp, null)
-  assert.deepEqual(reads.sort(), ['pod', 'pvc'])
+  if (input.options.browser) {
+    assert(observed.browserPvc?.uid && observed.browserPvc.uid !== observed.pvc.uid)
+    assert.equal(observed.browserPvc.deletionTimestamp, null)
+  }
+  assert.deepEqual(reads.sort(), input.options.browser ? ['pod', 'pvc', 'pvc'] : ['pod', 'pvc'])
   assert.equal(forbiddenCalls, 0)
   console.log(JSON.stringify({ isAccepted: true, observed, reads, forbiddenCalls,
     credentialIssuanceAccepted: false, replicaAdmissionAccepted: false }))

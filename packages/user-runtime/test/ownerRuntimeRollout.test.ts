@@ -4,7 +4,7 @@ import { NexusZoneApiClient } from '@nexus-ai-fs/vfs-client'
 import { createEgressPolicy, POLICY_FILENAME } from '@sudo/egress-policy'
 import { UserPodService, UserRuntimeUpdateRequiredError, userPodName, type UserPodOptions } from '../src/userPodService.js'
 import type { RuntimeRelease } from '../src/runtimeRelease.js'
-import { runtimeCredential } from './runtimeCredential.js'
+import { runtimeIssuer } from './runtimeCredential.js'
 import { userPodPlatform } from './userPodPlatform.js'
 
 function release(version: string, image: string, byte: string): RuntimeRelease {
@@ -24,18 +24,17 @@ function fixture(t: TestContext) {
   const options: UserPodOptions = { image: old.image.reference, release: old,
     nodeHost: 'compute.internal', namespace: 'test-runtimes', storageClass: 'retained-local',
     issuer: { endpoint: 'https://issuer.internal', tls: { ca: '/ca', cert: '/controller', key: '/controller-key' } } }
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({
-    mintUserRuntime: async (owner: string) => runtimeCredential(owner), close() {},
-  }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const write = kube.resources.write
   kube.resources.write = async (manifest, verb) => {
-    await write(manifest, verb)
+    const receipt = await write(manifest, verb)
     if (manifest.kind === 'Pod') {
       const metadata = manifest.metadata as { name: string }
       const pod = kube.objects.get(`pod:${metadata.name}`)!
       const image = (pod.spec!.containers as Array<{ image: string }>)[0]!.image
       pod.status!.containerStatuses = [{ name: 'runtime', imageID: versions.get(image)!.image.digest }]
     }
+    return receipt
   }
   kube.resources.observe = async name => {
     const pod = kube.objects.get(`pod:${name}`)!

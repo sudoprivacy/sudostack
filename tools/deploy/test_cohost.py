@@ -25,11 +25,14 @@ class CohostTests(unittest.TestCase):
         self.commands.mkdir()
         program = self.root / 'fixture.c'
         program.write_text('''#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
  if (argc > 1 && strcmp(argv[1], "--version") == 0) {
-  puts("nexusd-cohost v0.2.36 (sudocode 1234567, nexus-vfs v0.8.23) (plugin-abi 7)"); return 0;
+  const char *tag = getenv("TEST_NEXUS_VFS_TAG");
+  printf("nexusd-cohost v0.2.36 (sudocode 1234567, nexus-vfs %s) (plugin-abi 7)", tag ? tag : "v0.8.23");
+  return 0;
  }
  while (1) sleep(1);
 }
@@ -130,6 +133,20 @@ elif 'enable' in args:
         result = self.invoke('inspect')
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertEqual(before, set(self.root.rglob('*')))
+
+    def test_release_candidate_stamp_keeps_source_and_digest_checks(self):
+        self.environment['TEST_NEXUS_VFS_TAG'] = 'v0.8.29-rc.26'
+        valid = self.invoke('inspect')
+        self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+        self.assertIn('nexus-vfs v0.8.29-rc.26)', json.loads(valid.stdout)['binaryVersion'])
+        for mismatch in ({'source': 'f'*40}, {'sha256': 'f'*64}):
+            with self.subTest(mismatch=mismatch):
+                self.assertNotEqual(self.invoke('inspect', **mismatch).returncode, 0)
+        for tag in ('v0..29', 'v0.8.29-rc', 'v0.8.29-rc.', 'v0.8.29-rc.1x'):
+            self.environment['TEST_NEXUS_VFS_TAG'] = tag
+            with self.subTest(tag=tag):
+                self.assertNotEqual(self.invoke('inspect').returncode, 0)
+        self.assertFalse((self.root/'service.json').exists())
 
     def test_bad_digest_refuses_before_mutation(self):
         result = self.invoke(sha256='0'*64)

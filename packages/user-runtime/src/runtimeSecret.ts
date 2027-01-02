@@ -1,5 +1,25 @@
 import { X509Certificate } from 'node:crypto'
-import { userRuntimeServerName } from '@nexus-ai-fs/vfs-client'
+import { isDeepStrictEqual } from 'node:util'
+import { createUserRuntimeCredentialBundle, userRuntimeServerName, type SessionCredential } from '@nexus-ai-fs/vfs-client'
+
+/** Recover exactly the generation projected to this owner. The SDK validates
+ * its signed identity, lifetime, key pair and capabilities before renewal. */
+export function projectedRuntimeCredential(ownerId: string, data?: Record<string, string>): SessionCredential {
+  try {
+    const read = (name: string) => {
+      const encoded = data?.[name]
+      if (!encoded) throw new Error('Missing projected credential file')
+      return Buffer.from(encoded, 'base64')
+    }
+    const manifest = JSON.parse(read('credential.json').toString('utf8'))
+    const current = { subjectId: manifest.agent, certPem: read(manifest.cert),
+      keyPem: read(manifest.key), caPem: read(manifest.ca) }
+    const canonical = createUserRuntimeCredentialBundle(ownerId, current)
+    const expected = JSON.parse(canonical.manifest.toString('utf8'))
+    if (isDeepStrictEqual(manifest, expected)) return current
+  } catch { /* Decoding and TLS errors can contain credential material. */ }
+  throw new Error('Running user Pod needs a valid projected identity before renewal')
+}
 
 /** Retire only expired owner certificates issued by the current trusted CA. */
 export function renewRuntimeSecretData(ownerId: string, previous: Record<string, string>, next: Record<string, string>, ca: Buffer): Record<string, string> {

@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomUUID } from 'node:crypto'
+import { generateKeyPairSync, randomUUID, X509Certificate } from 'node:crypto'
 import forge from 'node-forge'
 import { userRuntimeServerName, type SessionCredential } from '@nexus-ai-fs/vfs-client'
 
@@ -23,11 +23,12 @@ authority.setExtensions([{ name: 'basicConstraints', cA: true }, { name: 'keyUsa
 authority.sign(authorityKeys.privateKey, forge.md.sha256.create())
 
 /** Real signed owner capabilities keep the SDK's production validation active in lifecycle tests. */
-export function runtimeCredential(ownerId: string, isExpired = false): SessionCredential {
-  const subjectId = `session-${randomUUID()}`
+export function runtimeCredential(ownerId: string, isExpired = false, dnsName = userRuntimeServerName(ownerId),
+  subjectId: string = `session-${randomUUID()}`): SessionCredential {
   const certificate = forge.pki.createCertificate()
   certificate.publicKey = leafKeys.publicKey
-  certificate.serialNumber = randomUUID().replaceAll('-', '')
+  // A positive nonzero first byte keeps the DER INTEGER minimal for every UUID.
+  certificate.serialNumber = '01' + randomUUID().replaceAll('-', '')
   certificate.validity.notBefore = new Date(Date.now() - (isExpired ? 600_000 : 1000))
   certificate.validity.notAfter = new Date(Date.now() + (isExpired ? -300_000 : 299_000))
   certificate.setSubject([{ name: 'commonName', value: subjectId }])
@@ -37,7 +38,7 @@ export function runtimeCredential(ownerId: string, isExpired = false): SessionCr
     { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
     { name: 'extKeyUsage', clientAuth: true, serverAuth: true },
     { name: 'subjectAltName', altNames: [
-      { type: 2, value: userRuntimeServerName(ownerId) },
+      { type: 2, value: dnsName },
       { type: 6, value: `nexus://agent/${subjectId}` },
       { type: 6, value: `nexus://owner/${ownerId}` },
     ] },
@@ -46,4 +47,21 @@ export function runtimeCredential(ownerId: string, isExpired = false): SessionCr
   return { subjectId, caPem: Buffer.from(forge.pki.certificateToPem(authority)),
     certPem: Buffer.from(forge.pki.certificateToPem(certificate)),
     keyPem: Buffer.from(forge.pki.privateKeyToPem(leafKeys.privateKey)) }
+}
+
+/** The real issuer assigns a new subject only on mint. */
+export function runtimeIssuer(onIssue?: (owner: string) => void | Promise<void>) {
+  return {
+    async mintUserRuntime(owner: string) {
+      await onIssue?.(owner)
+      return runtimeCredential(owner)
+    },
+    async renewSessionAgent(previous: SessionCredential) {
+      const owner = new X509Certificate(previous.certPem).subjectAltName?.split('URI:nexus://owner/')[1]
+      if (!owner) throw new Error('Missing fixture owner')
+      await onIssue?.(owner)
+      return runtimeCredential(owner, false, undefined, previous.subjectId)
+    },
+    close() {},
+  }
 }

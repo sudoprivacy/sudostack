@@ -214,7 +214,7 @@ def validate(options):
         raise ValueError('Source executable checksum mismatch')
     version = subprocess.run([str(options.binary), '--version'], check=True,
                              capture_output=True, text=True, timeout=10).stdout.strip()
-    stamp = re.search(r'\(sudocode ([a-f0-9]{7,40}), nexus-vfs v([0-9.]+)\)', version)
+    stamp = re.search(r'\(sudocode ([a-f0-9]{7,40}), nexus-vfs v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?\)', version)
     if not version.startswith('nexusd-cohost ') or not stamp or not options.source.startswith(stamp[1]):
         raise ValueError('Executable does not identify the expected cohost source')
     return version

@@ -5,7 +5,8 @@ import { NexusZoneApiClient } from '@nexus-ai-fs/vfs-client'
 import { createEgressPolicy, POLICY_FILENAME, POLICY_ENVIRONMENT } from '@sudo/egress-policy'
 import { UserPodService, UserRuntimeUpdateRequiredError, userPodName, type UserPodOptions } from '../src/userPodService.js'
 import type { RuntimeRelease } from '../src/runtimeRelease.js'
-import { runtimeCredential } from './runtimeCredential.js'
+import { projectedRuntimeCredential } from '../src/runtimeSecret.js'
+import { runtimeIssuer } from './runtimeCredential.js'
 import { userPodPlatform as platform } from './userPodPlatform.js'
 
 const options: UserPodOptions = {
@@ -15,7 +16,7 @@ const options: UserPodOptions = {
 
 void test('node analyzer relay keeps its credential outside the agent and binds upstream to actual node identity', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async (owner: string) => runtimeCredential(owner), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const service = new UserPodService({ ...options, egressAnalyzerRelay: { image: 'caddy:verified', secretName: 'node-analyzer-relay' } }, kube.resources, async () => {})
   t.after(() => service.close())
   await service.resolve('alice')
@@ -35,7 +36,7 @@ void test('node analyzer relay keeps its credential outside the agent and binds 
 
 void test('live policy delivery preserves the Pod, model credentials and later configuration updates', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async (owner: string) => runtimeCredential(owner), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const service = new UserPodService(options, kube.resources, async () => {})
   t.after(() => service.close())
   assert.equal(await service.configurePolicy('alice', createEgressPolicy()), undefined)
@@ -59,9 +60,9 @@ void test('live policy delivery preserves the Pod, model credentials and later c
 void test('same owner allocations keep independent Pods and volumes through concurrent creation and one allocation upgrade', async t => {
   const kube = platform(true)
   const issuedOwners: string[] = []
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async (owner: string) => {
-    issuedOwners.push(owner); return runtimeCredential(owner)
-  }, close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(async owner => {
+    issuedOwners.push(owner)
+  }))
   const runtime = new UserPodService(options, kube.resources, async () => {})
   t.after(() => runtime.close())
   const secondary = runtime.forAllocation('secondary')
@@ -102,9 +103,7 @@ void test('a newly created Pod receives projection notifications on later creden
     assert.equal(uid, kube.objects.get('pod')!.metadata.uid)
     projected.push({ name, uid, ownerId })
   }
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({
-    mintUserRuntime: async (owner: string) => runtimeCredential(owner), close() {},
-  }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const service = new UserPodService(options, kube.resources, async () => {})
   t.after(() => service.close())
   await service.resolve('alice')
@@ -140,7 +139,7 @@ void test('primary placement names remain compatible and allocation IDs cannot b
 
 void test('cached readiness cannot hide an allocation mounting a sibling volume', async t => {
   const kube = platform(true)
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const runtime = new UserPodService(options, kube.resources, async () => {})
   t.after(() => runtime.close())
   const secondary = runtime.forAllocation('secondary')
@@ -168,7 +167,7 @@ void test('Agent discovery does not provision a missing box and refuses another 
 
 void test('an owner rollout waits for drain, retains the PVC and blocks competing starts', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const old = new UserPodService(options, kube.resources, async () => {})
   await old.resolve('alice')
   await old.close()
@@ -194,7 +193,7 @@ void test('an owner rollout waits for drain, retains the PVC and blocks competin
 for (const phase of ['Succeeded', 'Failed']) {
   void test(`an owner upgrade replaces a ${phase} Pod without waiting for its stopped runtime`, async t => {
     const kube = platform()
-    t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+    t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
     const configuration = { 'sudocode.json': '{"model":"retained"}', 'backend-config.json': '{"mounts":[]}' }
     const old = new UserPodService(options, kube.resources, async () => {})
     await old.resolve('alice', configuration)
@@ -231,7 +230,7 @@ for (const phase of ['Succeeded', 'Failed']) {
 
 void test('an upgrade of a terminal Pod checks the Secret owner before draining any work', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const old = new UserPodService(options, kube.resources, async () => {})
   await old.resolve('alice')
   await old.close()
@@ -251,9 +250,9 @@ void test('an upgrade of a terminal Pod checks the Secret owner before draining 
 void test('concurrent discovery shares authentication for an older Pod and preserves its configuration', async t => {
   const kube = platform()
   let issued = 0
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => {
-    issued++; return runtimeCredential('alice')
-  }, close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(async () => {
+    issued++
+  }))
   const old = new UserPodService(options, kube.resources, async () => {})
   const configuration = { 'sudocode.json': '{"model":"original"}', 'backend-config.json': '{"mounts":[]}' }
   await old.resolve('alice', configuration)
@@ -278,7 +277,7 @@ void test('concurrent discovery shares authentication for an older Pod and prese
 
 void test('discovery never recreates a Pod lost during authentication', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const old = new UserPodService(options, kube.resources, async () => {})
   await old.resolve('alice')
   await old.close()
@@ -295,9 +294,9 @@ void test('discovery never recreates a Pod lost during authentication', async t 
 void test('discovery refuses a pending upgrade and a nonrunning Pod before renewing credentials', async t => {
   const kube = platform()
   let issued = 0
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => {
-    issued++; return runtimeCredential('alice')
-  }, close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(async () => {
+    issued++
+  }))
   const old = new UserPodService(options, kube.resources, async () => {})
   await old.resolve('alice')
   await old.close()
@@ -321,10 +320,9 @@ void test('controller closure joins discovery credential delivery and refuses th
   let started!: () => void
   const waiting = new Promise<void>(resolve => { started = resolve })
   const ready = new Promise<void>(resolve => { release = resolve })
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => {
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(async () => {
     if (isWaiting) { started(); await ready }
-    return runtimeCredential('alice')
-  }, close() {} }))
+  }))
   const old = new UserPodService(options, kube.resources, async () => {})
   await old.resolve('alice')
   await old.close()
@@ -350,10 +348,9 @@ void test('controller closure joins credential delivery before a replacement can
   let markWaiting!: () => void
   const waiting = new Promise<void>(resolve => { markWaiting = resolve })
   const credentialReady = new Promise<void>(resolve => { releaseCredential = resolve })
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => {
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(async () => {
     if (isWaiting) { markWaiting(); await credentialReady }
-    return runtimeCredential('alice')
-  }, close() {} }))
+  }))
   const service = new UserPodService(options, kube.resources, async () => {})
   await service.resolve('alice')
   isWaiting = true
@@ -373,7 +370,7 @@ void test('controller closure joins credential delivery before a replacement can
 void test('upgrade refuses a foreign identity and a Pod replaced during authenticated readiness', async t => {
   const kube = platform()
   let issued = 0
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => { issued++; return runtimeCredential('alice') }, close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(() => { issued++ }))
   const old = new UserPodService(options, kube.resources, async () => {})
   await old.resolve('alice')
   await old.close()
@@ -397,7 +394,7 @@ void test('upgrade refuses a foreign identity and a Pod replaced during authenti
 
 void test('a failed replacement restores the prior owner image and model configuration on the retained volume', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const configuration = { 'sudocode.json': '{}', 'backend-config.json': '{"mounts":[{"owner":"alice"}]}' }
   const old = new UserPodService(options, kube.resources, async () => {})
   await old.resolve('alice', configuration)
@@ -405,9 +402,10 @@ void test('a failed replacement restores the prior owner image and model configu
   const pvc = kube.objects.get('pvc')
   const write = kube.resources.write
   t.mock.method(kube.resources, 'write', async (manifest: Record<string, unknown>, verb?: 'create' | 'apply') => {
-    await write(manifest, verb)
+    const receipt = await write(manifest, verb)
     const container = (manifest.spec as { containers?: Array<{ image: string }> })?.containers?.[0]
     if (manifest.kind === 'Pod' && container?.image === 'runtime:broken') kube.objects.get('pod')!.status = { phase: 'Failed' }
+    return receipt
   })
   const service = new UserPodService({ ...options, image: 'runtime:broken' }, kube.resources, async () => {})
   t.after(() => service.close())
@@ -426,11 +424,10 @@ void test('concurrent sessions share one user Pod without delivering cluster aut
   let issued = 0
   t.mock.method(NexusZoneApiClient, 'withMtls', (endpoint: string) => {
     assert.equal(endpoint, options.issuer.endpoint)
-    return { mintUserRuntime: async (owner: string) => {
+    return runtimeIssuer(owner => {
       assert.equal(owner, 'alice')
       issued++
-      return runtimeCredential(owner)
-    }, close() {} }
+    })
   })
   const service = new UserPodService(options, kube.resources, async () => {})
   t.after(() => service.close())
@@ -482,10 +479,9 @@ void test('concurrent requests recreate a lost owner Pod on the same PVC and con
   const kube = platform()
   let issued = 0
   let verified = 0
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => {
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(async () => {
     issued++
-    return runtimeCredential('alice')
-  }, close() {} }))
+  }))
   const service = new UserPodService(options, kube.resources, async () => { verified++ })
   t.after(() => service.close())
   const configuration = { 'sudocode.json': '{"model":"owner-model"}', 'backend-config.json': '{"mounts":[{"owner":"alice"}]}' }
@@ -507,10 +503,81 @@ void test('concurrent requests recreate a lost owner Pod on the same PVC and con
   }
 })
 
+for (const timing of ['before', 'during'] as const) {
+  void test(`a Pod replaced ${timing} renewal retires the old timer without updating the Secret`, async t => {
+    const kube = platform()
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let issued = 0
+    const replace = () => { kube.objects.get('pod')!.metadata.uid = randomUUID() }
+    t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(() => {
+      if (++issued === 2 && timing === 'during') replace()
+    }))
+    const runtime = new UserPodService(options, kube.resources, async () => {})
+    t.after(() => runtime.close())
+    await runtime.resolve('alice')
+    const writes = kube.writes.length
+    if (timing === 'before') replace()
+    const advance = async () => {
+      t.mock.timers.tick(90_000)
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    await advance()
+    assert.equal(issued, timing === 'before' ? 1 : 2)
+    assert.equal(kube.writes.length, writes)
+    const reads = t.mock.method(kube.resources, 'read')
+    await advance()
+    assert.equal(reads.mock.callCount(), 0, 'the stale timer must stop polling')
+    await runtime.resolve('alice')
+    const reconnected = kube.writes.length
+    await advance()
+    assert.equal(kube.writes.length, reconnected + 1, 'the replacement renews independently')
+  })
+}
+
+void test('disallowed mount sharing retires the existing credential renewal without retrying', async t => {
+  const kube = platform()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
+  const service = new UserPodService(options, kube.resources, async () => {})
+  t.after(() => service.close())
+  await service.resolve('alice')
+  const writes = kube.writes.length
+  const pod = kube.objects.get('pod')!
+  pod.spec!.ephemeralContainers = [{ name: 'extra', volumeMounts: [{ name: 'data', mountPath: '/copy' }] }]
+  t.mock.timers.tick(90_000)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(kube.writes.length, writes)
+  const reads = t.mock.method(kube.resources, 'read')
+  t.mock.timers.tick(90_000)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(reads.mock.callCount(), 0)
+})
+
+void test('a transient issuer failure keeps the original Pod renewal schedule alive', async t => {
+  const kube = platform()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let issued = 0
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer(() => {
+    if (++issued === 2) throw new Error('temporary issuer outage')
+  }))
+  const runtime = new UserPodService(options, kube.resources, async () => {})
+  t.after(() => runtime.close())
+  await runtime.resolve('alice')
+  const writes = kube.writes.length
+  t.mock.timers.tick(90_000)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(issued, 2)
+  assert.equal(kube.writes.length, writes)
+  t.mock.timers.tick(5_000)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(issued, 3)
+  assert.equal(kube.writes.length, writes + 1)
+})
+
 void test('an externally replaced Pod invalidates cached readiness without creating another Pod', async t => {
   const kube = platform()
   let verified = 0
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const service = new UserPodService(options, kube.resources, async () => { verified++ })
   t.after(() => service.close())
   await service.resolve('alice')
@@ -526,7 +593,7 @@ void test('an externally replaced Pod invalidates cached readiness without creat
 
 void test('a restarted controller reuses the owned Pod, Service and retained volume', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const service = new UserPodService(options, kube.resources, async () => {})
   t.after(() => service.close())
   await service.resolve('alice')
@@ -560,13 +627,14 @@ void test('a matching requested image cannot hide a running image with another d
     cohost: { version: '0.2.28', nexusVersion: '0.8.10', pluginAbi: 7, binaryDigest: digest },
     issuerVersion: '0.8.10', image: { reference: options.image, digest, digestKind: 'oci-config' },
     archive: { name: 'runtime.tar.gz', digest } }
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   kube.resources.observe = async () => ({ version: 'nexusd-cohost v0.2.28 (sudocode b2e2c57, nexus-vfs v0.8.10) (plugin-abi 7)', binaryDigest: digest })
   const write = kube.resources.write
   t.mock.method(kube.resources, 'write', async (manifest: Record<string, unknown>, verb?: 'create' | 'apply') => {
-    await write(manifest, verb)
+    const receipt = await write(manifest, verb)
     if (manifest.kind === 'Pod') kube.objects.get('pod')!.status!.containerStatuses =
       [{ name: 'runtime', imageID: `sha256:${'b'.repeat(64)}` }]
+    return receipt
   })
   const service = new UserPodService({ ...options, release }, kube.resources, async () => {})
   t.after(() => service.close())
@@ -582,7 +650,7 @@ void test('a matching requested image cannot hide a running image with another d
 
 void test('controller restart preserves projected configuration and refuses a live provider change', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const configuration = { 'sudocode.json': '{"auth_modes":{"proxy":{"moss":{"apiKey":"fixture"}}}}',
     'backend-config.json': '{"mounts":[{"path":"/model","backend_type":"anthropic"}]}' }
   const first = new UserPodService(options, kube.resources, async () => {})
@@ -605,7 +673,7 @@ void test('controller restart preserves projected configuration and refuses a li
 
 void test('cached and restarted controllers report controlled update requirements without changing a live owner', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const service = new UserPodService(options, kube.resources, async () => {})
   t.after(() => service.close())
   await service.resolve('alice')
@@ -628,7 +696,7 @@ void test('cached and restarted controllers report controlled update requirement
 
 void test('placement waits for authenticated readiness and controller closure cancels the wait', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   let markStarted!: () => void
   const started = new Promise<void>(resolve => { markStarted = resolve })
   let isResolved = false
@@ -649,9 +717,88 @@ void test('placement waits for authenticated readiness and controller closure ca
   assert.ok(kube.objects.has('pvc'))
 })
 
+void test('a live cohost retains its subject across restart and configuration delivery until explicit retirement', async t => {
+  const kube = platform()
+  const issuer = runtimeIssuer()
+  const mint = t.mock.method(issuer, 'mintUserRuntime')
+  const renew = t.mock.method(issuer, 'renewSessionAgent')
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => issuer)
+  const selected = () => projectedRuntimeCredential('alice', kube.objects.get('secret')!.data)
+  const first = new UserPodService(options, kube.resources, async () => {})
+  await first.resolve('alice')
+  await first.close()
+  const initial = selected()
+  const pod = kube.objects.get('pod')
+  const next = new UserPodService(options, kube.resources, async () => {})
+  t.after(() => next.close())
+  await next.resolve('alice')
+  const restarted = selected()
+  assert.equal(restarted.subjectId, initial.subjectId)
+  assert(!restarted.certPem.equals(initial.certPem))
+  await next.resolve('alice', { 'sudocode.json': '{"model":"updated"}', 'backend-config.json': '{"mounts":[]}' })
+  assert.equal(selected().subjectId, initial.subjectId)
+  assert(!selected().certPem.equals(restarted.certPem))
+  assert.equal(renew.mock.callCount(), 2)
+  assert.equal(mint.mock.callCount(), 1)
+  assert.equal(kube.objects.get('pod'), pod)
+  await next.retire('alice')
+  await next.resolve('alice')
+  assert.notEqual(selected().subjectId, initial.subjectId)
+  assert.equal(mint.mock.callCount(), 2)
+})
+
+for (const cause of ['missing', 'malformed', 'generation', 'foreign', 'expired', 'revoked'] as const) {
+  void test(`a ${cause} projected identity never authorizes a replacement grant or drain`, async t => {
+    const kube = platform()
+    const issuer = runtimeIssuer()
+    const mint = t.mock.method(issuer, 'mintUserRuntime')
+    t.mock.method(NexusZoneApiClient, 'withMtls', () => issuer)
+    const first = new UserPodService(options, kube.resources, async () => {})
+    await first.resolve('alice')
+    const secret = kube.objects.get('secret')!
+    const data = secret.data!
+    const manifest = JSON.parse(Buffer.from(data['credential.json']!, 'base64').toString())
+    await first.close()
+    switch (cause) {
+      case 'missing': delete data[manifest.key]; break
+      case 'malformed': data['credential.json'] = Buffer.from('bad manifest').toString('base64'); break
+      case 'generation':
+        data['other.key.pem'] = data[manifest.key]!
+        data['credential.json'] = Buffer.from(JSON.stringify({ ...manifest, key: 'other.key.pem' })).toString('base64')
+        break
+      case 'foreign': {
+        const other = platform()
+        const second = new UserPodService(options, other.resources, async () => {})
+        await second.resolve('bob')
+        await second.close()
+        secret.data = other.objects.get('secret')!.data!
+        break
+      }
+      case 'expired': t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 301_000 }); break
+    }
+    const renew = t.mock.method(issuer, 'renewSessionAgent', async () => { throw new Error('Issuer refused renewal') })
+    const previousMints = mint.mock.callCount()
+    const runtime = new UserPodService(options, kube.resources, async () => assert.fail('unexpected readiness'))
+    t.after(() => runtime.close())
+    const before = kube.writes.length
+    const pod = kube.objects.get('pod')
+    const reason = cause === 'revoked' ? /Issuer refused renewal/ : /valid projected identity/
+    await assert.rejects(runtime.resolve('alice'), reason)
+    await assert.rejects(runtime.find('alice'), reason)
+    assert.equal(kube.writes.length, before)
+    await assert.rejects(runtime.upgrade('alice', async () => assert.fail('unexpected drain')), reason)
+    assert.equal(kube.writes.length, before + 1, 'only the short-lived upgrade lock was acquired')
+    assert.equal(kube.objects.has('upgrade-secret'), false)
+    assert.equal(kube.objects.get('pod'), pod)
+    assert.equal(kube.objects.get('secret'), secret)
+    assert.equal(mint.mock.callCount(), previousMints)
+    assert.equal(renew.mock.callCount(), cause === 'revoked' ? 3 : 0)
+  })
+}
+
 void test('retiring an owner removes only the Pod; discovery leaves it stopped and resolve restores it on the retained volume', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const configuration = { 'sudocode.json': '{"model":"retained"}', 'backend-config.json': '{"mounts":[]}' }
   const runtime = new UserPodService(options, kube.resources, async () => {})
   t.after(() => runtime.close())
@@ -684,7 +831,7 @@ void test('retiring an owner without a Pod reports nothing to stop and releases 
 
 void test('retirement refuses a Pod owned by someone else and a runtime held by an upgrade lock', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const old = new UserPodService(options, kube.resources, async () => {})
   await old.resolve('alice')
   await old.close()
@@ -714,7 +861,7 @@ void test('retirement refuses a Pod owned by someone else and a runtime held by 
 
 void test('the fleet listing reports each owner allocation with a Pod and ignores other Pods', async t => {
   const kube = platform(true)
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async (owner: string) => runtimeCredential(owner), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const runtime = new UserPodService(options, kube.resources, async () => {})
   t.after(() => runtime.close())
   await runtime.resolve('alice')
@@ -733,7 +880,7 @@ void test('the fleet listing reports each owner allocation with a Pod and ignore
 
 void test('inspection reports an upgrade lock, and recovery removes only a stale lock nobody here holds', async t => {
   const kube = platform()
-  t.mock.method(NexusZoneApiClient, 'withMtls', () => ({ mintUserRuntime: async () => runtimeCredential('alice'), close() {} }))
+  t.mock.method(NexusZoneApiClient, 'withMtls', () => runtimeIssuer())
   const runtime = new UserPodService(options, kube.resources, async () => {})
   t.after(() => runtime.close())
   await runtime.resolve('alice')

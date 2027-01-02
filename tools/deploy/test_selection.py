@@ -1,6 +1,7 @@
 import copy
 import json
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,8 @@ import selection
 
 
 class SelectionTests(test_checkpoint.CheckpointTests):
+    service = 'import time; print("ready", flush=True); time.sleep(600)\n'
+
     def setUp(self):
         super().setUp()
         self.unit_files = {}
@@ -20,7 +23,7 @@ class SelectionTests(test_checkpoint.CheckpointTests):
         shutil.copy2(Path(sys.executable).resolve(),self.version)
         self.version.chmod(0o700)
         self.entry = self.home/'application.py'
-        self.entry.write_text('import time; time.sleep(600)\n')
+        self.entry.write_text(self.service)
         directory = self.home/'units'
         directory.mkdir(mode=0o700)
         self.prepared = []
@@ -28,7 +31,7 @@ class SelectionTests(test_checkpoint.CheckpointTests):
         selection_checkpoint['paths']['units'] = str(directory)
         for unit in self.plan['units']:
             path = directory/unit['name']
-            path.write_text(json.dumps([sys.executable,'-c','import time;time.sleep(600)']))
+            path.write_text(json.dumps([sys.executable, '-c', self.service]))
             self.unit_files[unit['name']] = path
             old = digest(path)
             selection_checkpoint['pins'].append({'path':str(path),'sha256':old})
@@ -42,11 +45,16 @@ class SelectionTests(test_checkpoint.CheckpointTests):
 
     def start(self, unit):
         path = getattr(self,'unit_files',{}).get(unit)
-        if path:
-            self.children[unit] = subprocess.Popen(json.loads(path.read_text()),stdin=subprocess.DEVNULL,
-                                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        else:
-            super().start(unit)
+        if not path:
+            return super().start(unit)
+        # The simulated service manager must wait for the application to
+        # start. Popen alone only confirms that the interpreter was launched.
+        child = subprocess.Popen(json.loads(path.read_text()), stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.children[unit] = child
+        with child.stdout as ready:
+            if not select.select([ready], [], [], 5)[0] or ready.read1() != b'ready\n':
+                raise OSError('test service did not start: ' + unit)
 
     def dispatch(self,*args):
         if args == ('daemon-reload',):
@@ -68,6 +76,15 @@ class SelectionTests(test_checkpoint.CheckpointTests):
         self.assertFalse(result['automaticDataRollback'])
         with self.assertRaisesRegex(ValueError,'Pinned configuration changed'):
             selection.select(self.selection_plan,self.home/'second',True)
+
+    def test_exiting_before_application_start_is_not_an_active_service(self):
+        self.entry.write_text('raise SystemExit(0)\n')
+        for candidate in self.selection_plan['candidates']:
+            candidate['argumentFiles'][0]['sha256'] = digest(self.entry)
+        result = selection.select(self.selection_plan, self.home/'early-exit', True)
+        self.assertEqual(result['status'], 'not-completed', result)
+        self.assertIn('test service did not start', result['error'])
+        self.assertTrue(all(child.poll() is not None for child in self.children.values()))
 
     def test_stale_candidate_and_unpinned_selection_refuse_before_stopping(self):
         altered = copy.deepcopy(self.selection_plan)
